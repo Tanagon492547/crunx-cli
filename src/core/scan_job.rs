@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chrono::Utc;
 
-use crate::cli::ScanFocus;
+use crate::cli::{ReportFormat, ScanFocus};
 use crate::config::EffectiveConfig;
 use crate::core::distiller::DistilledBrief;
 use crate::core::graph::DependencyGraph;
@@ -12,6 +12,7 @@ use crate::core::orchestrator::{compute_token_stats, run_hybrid_scan, Orchestrat
 use crate::providers::routing::{build_provider_for_role, RoutingRole};
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{write_isolated_report, SavedReportPaths};
+use crate::reporters::html::HtmlReporter;
 use crate::reporters::markdown::MarkdownReporter;
 use crate::reporters::model::{Finding, ScanReport};
 use crate::reporters::Reporter;
@@ -25,6 +26,7 @@ pub struct ScanJobSpec {
     pub target_scope: String,
     pub focus: ScanFocus,
     pub route: RoutingRole,
+    pub format: ReportFormat,
     pub ephemeral: bool,
     pub brief: DistilledBrief,
     pub graph: DependencyGraph,
@@ -38,6 +40,7 @@ pub struct ScanJobSpec {
 pub struct ScanJobOutcome {
     pub report: ScanReport,
     pub markdown: String,
+    pub html: Option<String>,
     pub saved: Option<SavedReportPaths>,
 }
 
@@ -112,11 +115,13 @@ pub async fn execute_scan_job(
     };
 
     let markdown = MarkdownReporter.render(&report);
+    let html = (spec.format == ReportFormat::Html).then(|| HtmlReporter.render(&report));
     let saved = match write_isolated_report(
         &effective.reports_dir,
         &spec.report_root,
         &report,
         &markdown,
+        html.as_deref(),
         spec.ephemeral,
         effective.machine.queue.retention_days,
     ) {
@@ -131,15 +136,20 @@ pub async fn execute_scan_job(
 
     if let Some(qm) = queue {
         let _ = qm.record_token_usage(&spec.job_id, &report.token_stats);
-        let saved_str = saved
-            .as_ref()
-            .map(|s| s.markdown_path.to_string_lossy().into_owned());
+        let saved_str = saved.as_ref().map(|s| {
+            s.html_path
+                .as_ref()
+                .unwrap_or(&s.markdown_path)
+                .to_string_lossy()
+                .into_owned()
+        });
         let _ = qm.mark_completed(&spec.job_id, saved_str.as_deref());
     }
 
     Ok(ScanJobOutcome {
         report,
         markdown,
+        html,
         saved,
     })
 }

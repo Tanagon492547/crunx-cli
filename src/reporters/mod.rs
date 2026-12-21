@@ -1,4 +1,6 @@
 pub mod fs_guard;
+pub mod html;
+mod html_style;
 pub mod markdown;
 pub mod model;
 

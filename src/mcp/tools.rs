@@ -451,6 +451,7 @@ fn spawn_background_scan(job: BackgroundScanJob) {
                 target_scope: job.target_scope,
                 focus: job.focus,
                 route: job.route,
+                format: crate::cli::ReportFormat::Md,
                 ephemeral: job.ephemeral,
                 brief: job.brief,
                 graph: job.graph,

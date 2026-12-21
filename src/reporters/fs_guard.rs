@@ -15,8 +15,10 @@ pub struct SavedReportPaths {
     pub actor_dir: PathBuf,
     pub markdown_path: PathBuf,
     pub json_path: PathBuf,
+    pub html_path: Option<PathBuf>,
     pub latest_md_path: PathBuf,
     pub latest_json_path: PathBuf,
+    pub latest_html_path: Option<PathBuf>,
 }
 
 /// Enforces Zero-Leak Rule #1 & UE-06:
@@ -37,13 +39,15 @@ pub fn ensure_safe_reports_dir(reports_dir: &Path, project_root: &Path) -> Resul
     Ok(())
 }
 
-/// Writes JSON + Markdown into `<reports_dir>/<project_id>/<actor>/` with `0700`/`0600` permissions
-/// and prunes expired reports older than `retention_days`. Skips disk writes when `ephemeral == true`.
+/// Writes JSON + Markdown (+ optional HTML) into `<reports_dir>/<project_id>/<actor>/`
+/// with `0700`/`0600` permissions and prunes expired reports older than `retention_days`.
+/// Skips disk writes when `ephemeral == true`.
 pub fn write_isolated_report(
     reports_dir: &Path,
     project_root: &Path,
     report: &ScanReport,
     markdown: &str,
+    html: Option<&str>,
     ephemeral: bool,
     retention_days: u32,
 ) -> Result<Option<SavedReportPaths>> {
@@ -79,6 +83,16 @@ pub fn write_isolated_report(
     write_secure_file(&latest_json_path, &json_pretty)?;
     write_secure_file(&latest_md_path, markdown)?;
 
+    let (html_path, latest_html_path) = if let Some(html_body) = html {
+        let hp = actor_dir.join(format!("{stem}.html"));
+        let lhp = actor_dir.join("latest.html");
+        write_secure_file(&hp, html_body)?;
+        write_secure_file(&lhp, html_body)?;
+        (Some(hp), Some(lhp))
+    } else {
+        (None, None)
+    };
+
     if retention_days > 0 {
         let _ = prune_expired_reports(&actor_dir, retention_days);
     }
@@ -87,8 +101,10 @@ pub fn write_isolated_report(
         actor_dir,
         markdown_path,
         json_path,
+        html_path,
         latest_md_path,
         latest_json_path,
+        latest_html_path,
     }))
 }
 
@@ -139,13 +155,15 @@ pub fn find_stray_reports_in_repo(project_root: &Path) -> Vec<PathBuf> {
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
 
-        let is_crux_suffix =
-            name.ends_with(".crux-report.md") || name.ends_with(".crux-report.json");
-        let is_latest_under_reports = (name == "latest.md" || name == "latest.json")
-            && path
-                .parent()
-                .and_then(|p| p.file_name())
-                .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case("reports"));
+        let is_crux_suffix = name.ends_with(".crux-report.md")
+            || name.ends_with(".crux-report.json")
+            || name.ends_with(".crux-report.html");
+        let is_latest_under_reports =
+            (name == "latest.md" || name == "latest.json" || name == "latest.html")
+                && path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case("reports"));
 
         if is_crux_suffix || is_latest_under_reports {
             stray.push(path.to_path_buf());
@@ -168,7 +186,7 @@ fn prune_expired_reports(actor_dir: &Path, retention_days: u32) -> Result<()> {
 
     for entry in fs::read_dir(actor_dir)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "latest.md" || name == "latest.json" {
+        if name == "latest.md" || name == "latest.json" || name == "latest.html" {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -267,18 +285,36 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
 
         // Ephemeral writes nothing
-        let none = write_isolated_report(&safe_reports, &repo, &sample_report(), "# MD", true, 7)
-            .unwrap();
+        let none = write_isolated_report(
+            &safe_reports,
+            &repo,
+            &sample_report(),
+            "# MD",
+            Some("<html>ok</html>"),
+            true,
+            7,
+        )
+        .unwrap();
         assert!(none.is_none());
         assert!(!safe_reports.exists());
 
-        // Normal writes isolated <project_id>/<actor>/ files
-        let saved = write_isolated_report(&safe_reports, &repo, &sample_report(), "# MD", false, 7)
-            .unwrap()
-            .expect("should save report");
+        // Normal writes isolated <project_id>/<actor>/ files including optional HTML
+        let saved = write_isolated_report(
+            &safe_reports,
+            &repo,
+            &sample_report(),
+            "# MD",
+            Some("<html>ok</html>"),
+            false,
+            7,
+        )
+        .unwrap()
+        .expect("should save report");
         assert!(saved.markdown_path.exists());
         assert!(saved.json_path.exists());
         assert!(saved.latest_md_path.exists());
+        assert!(saved.html_path.as_ref().is_some_and(|p| p.exists()));
+        assert!(saved.latest_html_path.as_ref().is_some_and(|p| p.exists()));
         assert!(saved
             .actor_dir
             .ends_with(Path::new("demo-11223344").join("athen")));
@@ -287,11 +323,14 @@ mod tests {
     #[test]
     fn detects_stray_crux_reports_inside_repo() {
         let dir = tempdir().unwrap();
-        let stray_file = dir.path().join("leak.crux-report.md");
-        fs::write(&stray_file, "# leaked report").unwrap();
+        let stray_md = dir.path().join("leak.crux-report.md");
+        let stray_html = dir.path().join("leak.crux-report.html");
+        fs::write(&stray_md, "# leaked report").unwrap();
+        fs::write(&stray_html, "<html>leaked</html>").unwrap();
 
         let found = find_stray_reports_in_repo(dir.path());
-        assert_eq!(found.len(), 1);
-        assert!(found[0].ends_with("leak.crux-report.md"));
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|p| p.ends_with("leak.crux-report.md")));
+        assert!(found.iter().any(|p| p.ends_with("leak.crux-report.html")));
     }
 }
