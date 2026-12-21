@@ -1,6 +1,6 @@
 [package]
 name = "crux"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Self-Hosted Local AI Gateway & State-Driven DevSecOps Orchestrator"
 license = "MIT"
@@ -19,6 +19,7 @@ axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 directories = "6"
+getrandom = "0.2"
 ignore = "0.4"
 owo-colors = "4"
 regex = "1"

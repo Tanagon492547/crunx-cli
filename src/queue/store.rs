@@ -48,6 +48,18 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     PRIMARY KEY (job_id, chunk_index),
     FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash  TEXT PRIMARY KEY,
+    actor       TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    revoked     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_expires
+    ON sessions (expires_at);
 "#;
 
 pub fn open_and_migrate(db_path: &Path) -> Result<Connection> {

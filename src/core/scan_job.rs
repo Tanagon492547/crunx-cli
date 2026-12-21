@@ -26,6 +26,7 @@ pub struct ScanJobSpec {
     pub focus: ScanFocus,
     pub route: RoutingRole,
     pub ephemeral: bool,
+    pub quiet: bool,
     pub brief: DistilledBrief,
     pub graph: DependencyGraph,
     pub static_findings: Vec<Finding>,
@@ -50,6 +51,9 @@ pub async fn execute_scan_job(
     let started = Instant::now();
 
     if let Some(qm) = queue {
+        if !spec.quiet {
+            eprintln!("[crux] Waiting for FIFO / GPU slot (job {})...", spec.job_id);
+        }
         let guard = effective.build_resource_guard();
         let timeout = Duration::from_secs(effective.machine.queue.job_timeout_sec);
         qm.acquire_turn(&spec.job_id, &guard, timeout).await?;
@@ -65,6 +69,15 @@ pub async fn execute_scan_job(
         }
     };
 
+    let progress_cb = |msg: &str| {
+        eprintln!("[crux] {msg}");
+    };
+    let on_progress: Option<&(dyn Fn(&str) + Send + Sync)> = if spec.quiet {
+        None
+    } else {
+        Some(&progress_cb)
+    };
+
     let orch = match run_hybrid_scan(
         OrchestratorInput {
             project_root: spec.verify_root.as_deref(),
@@ -75,6 +88,7 @@ pub async fn execute_scan_job(
             focus: spec.focus,
             context_budget_tokens: effective.machine.budget.default_context_tokens,
             max_output_tokens: effective.machine.budget.max_output_tokens,
+            on_progress,
         },
         provider.as_ref(),
         queue,

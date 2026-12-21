@@ -1,0 +1,30 @@
+# crunx-cli (CRUX)
+
+**Self-hosted Local AI Gateway & State-Driven DevSecOps CLI in Rust** — no Git or Rust toolchain required.
+
+This npm package automatically downloads the matching prebuilt native binary from [GitHub Releases](https://github.com/Tanagon492547/crunx-cli/releases) and verifies its SHA-256 checksum during `postinstall`.
+
+## Install
+
+```bash
+npm install -g crunx-cli
+```
+
+## Quick Start
+
+```bash
+# Standalone (1 PC)
+crux init
+crux scan --diff
+
+# Host Server
+crux init
+crux serve --host 0.0.0.0 --ephemeral
+
+# Client PC (web-style session login)
+crux login http://<HOST_IP>:4815
+crux scan --diff
+```
+
+Run `crux help` or `crux doctor` anytime. Full documentation & security policy:
+https://github.com/Tanagon492547/crunx-cli

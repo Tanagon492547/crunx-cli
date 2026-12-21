@@ -235,3 +235,115 @@ async fn rate_limiter_returns_429_with_retry_after() {
     assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(blocked.headers().contains_key("retry-after"));
 }
+
+#[tokio::test]
+async fn session_login_expiry_and_logout_lifecycle() {
+    let dir = tempdir().unwrap();
+    let (llm_url, _llm) = spawn_mock_llm().await;
+    let reports_dir = dir.path().join("reports");
+    let db_path = dir.path().join("queue.db");
+    let mut machine = MachineConfig::default();
+    machine.server.rate_limit_per_minute = 30;
+    machine.server.session_ttl_days = 7;
+    machine.providers.insert(
+        "local_main".to_string(),
+        ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(llm_url),
+            model: "mock:7b".to_string(),
+            api_key_env: None,
+            api_key: None,
+        },
+    );
+    let queue = Arc::new(QueueManager::open(&db_path, machine.queue.clone()).unwrap());
+    let effective = EffectiveConfig {
+        machine,
+        project: ProjectConfig::default(),
+        db_path,
+        reports_dir,
+        resolved_concurrency: 1,
+    };
+    let state = Arc::new(ServerState {
+        expected_token: TEST_TOKEN.to_string(),
+        effective,
+        queue: Arc::clone(&queue),
+        rate_limiter: Arc::new(RateLimiter::new(30)),
+        server_ephemeral: true,
+        ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    // 1. Wrong passphrase -> 401
+    let bad = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&serde_json::json!({
+            "actor": "athen",
+            "device_name": "laptop",
+            "passphrase": "WRONG_PASSPHRASE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Valid passphrase -> issues session_token
+    let ok = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&serde_json::json!({
+            "actor": "athen",
+            "device_name": "laptop",
+            "passphrase": TEST_TOKEN
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body: crate::server::dto::LoginResponse = ok.json().await.unwrap();
+    assert!(body.session_token.starts_with("crux_s_"));
+
+    // 3. Session token works on protected endpoint
+    let q = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth(&body.session_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q.status(), StatusCode::OK);
+
+    // 4. Logout revokes session -> subsequent request returns 401
+    let out = client
+        .post(format!("{base}/api/auth/logout"))
+        .bearer_auth(&body.session_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::OK);
+    let after_logout = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth(&body.session_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Expired session -> 401 with renewal hint
+    let expired_tok = "TEST_EXPIRED_SESSION_001";
+    queue.create_session(expired_tok, "athen", "laptop", 7).unwrap();
+    queue.force_expire_session_for_test(expired_tok).unwrap();
+    let exp_resp = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth(expired_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::UNAUTHORIZED);
+    let exp_text = exp_resp.text().await.unwrap();
+    assert!(exp_text.to_ascii_lowercase().contains("expired"));
+}

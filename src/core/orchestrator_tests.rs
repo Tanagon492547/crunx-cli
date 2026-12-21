@@ -254,6 +254,7 @@ async fn resumes_from_sqlite_checkpoint_and_combines_static_plus_ai() {
             focus: ScanFocus::All,
             context_budget_tokens: 4096,
             max_output_tokens: 512,
+            on_progress: None,
         },
         &provider,
         Some(&qm),

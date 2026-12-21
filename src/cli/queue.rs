@@ -5,7 +5,7 @@ use owo_colors::OwoColorize;
 
 use crate::cli::remote;
 use crate::config::load_effective_for_root;
-use crate::config::machine::resolve_server_token;
+use crate::config::machine::resolve_client_token;
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::queue::model::JobRecord;
 use crate::queue::QueueManager;
@@ -22,7 +22,7 @@ pub async fn execute_queue(
     let scope = if all { None } else { Some(project_id.as_str()) };
 
     if let Some(ref server_url) = effective.machine.server_url {
-        let token = resolve_server_token(&effective.machine.server)?;
+        let token = resolve_client_token(&effective.machine.server)?;
         let entries = remote::fetch_queue(server_url, &token, scope, &current_actor.name).await?;
         if quiet {
             for e in &entries {

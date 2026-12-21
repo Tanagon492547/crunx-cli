@@ -1,0 +1,34 @@
+{
+  "name": "crunx-cli",
+  "version": "0.1.1",
+  "description": "Self-hosted Local AI Gateway & State-Driven DevSecOps CLI in Rust",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Tanagon492547/crunx-cli.git"
+  },
+  "homepage": "https://github.com/Tanagon492547/crunx-cli",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "crux": "bin/crux.js"
+  },
+  "files": [
+    "bin/crux.js",
+    "scripts/postinstall.js",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js"
+  },
+  "keywords": [
+    "crux",
+    "cli",
+    "devsecops",
+    "local-llm",
+    "ollama",
+    "mcp",
+    "security"
+  ]
+}

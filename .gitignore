@@ -8,6 +8,8 @@ docs-state-work/
 .omc/
 crux_ai_cli_execution_guide.md
 crux_project_blueprint.html
+assets/Screenshot*.png
+npm/bin/native/
 
 # Secrets & local environment
 .env

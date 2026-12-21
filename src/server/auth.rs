@@ -7,6 +7,9 @@ use axum::Json;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::queue::sessions::SessionValidation;
+use crate::queue::QueueManager;
+
 const WINDOW_DURATION: Duration = Duration::from_secs(60);
 
 /// Constant-time byte comparison (XOR fold) to prevent Bearer token timing leaks.
@@ -67,29 +70,24 @@ impl RateLimiter {
 
 pub type AuthError = (StatusCode, HeaderMap, Json<Value>);
 
-pub fn authorize_and_limit(
-    expected_token: &str,
+pub fn authorize_and_limit_with_sessions(
+    expected_master: &str,
+    queue: &QueueManager,
     limiter: &RateLimiter,
     headers: &HeaderMap,
     client_ip: &str,
-) -> Result<(), AuthError> {
+) -> Result<String, AuthError> {
     let Some(token) = extract_bearer_token(headers) else {
         return Err((
             StatusCode::UNAUTHORIZED,
             HeaderMap::new(),
-            Json(json!({ "error": "Missing or invalid Bearer token" })),
+            Json(json!({
+                "error": "Missing or invalid Bearer token. Run `crux login <SERVER_URL>` first."
+            })),
         ));
     };
 
-    if !constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            HeaderMap::new(),
-            Json(json!({ "error": "Invalid Bearer token" })),
-        ));
-    }
-
-    // Hash token prefix so raw tokens are never kept as map keys.
+    // Hash token prefix so raw tokens are never kept as rate-limit map keys.
     let digest = Sha256::digest(token.as_bytes());
     let key = format!("{:02x}{:02x}:{client_ip}", digest[0], digest[1]);
 
@@ -108,5 +106,25 @@ pub fn authorize_and_limit(
         ));
     }
 
-    Ok(())
+    if constant_time_eq(token.as_bytes(), expected_master.as_bytes()) {
+        return Ok(token.to_string());
+    }
+
+    match queue.validate_session(token) {
+        Ok(SessionValidation::Valid { .. }) => Ok(token.to_string()),
+        Ok(SessionValidation::Expired) => Err((
+            StatusCode::UNAUTHORIZED,
+            HeaderMap::new(),
+            Json(json!({
+                "error": "Session expired — run `crux login <SERVER_URL>` to renew."
+            })),
+        )),
+        Ok(SessionValidation::Invalid) | Err(_) => Err((
+            StatusCode::UNAUTHORIZED,
+            HeaderMap::new(),
+            Json(json!({
+                "error": "Invalid or revoked Bearer token. Run `crux login <SERVER_URL>` to reconnect."
+            })),
+        )),
+    }
 }

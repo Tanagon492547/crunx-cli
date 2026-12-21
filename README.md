@@ -9,6 +9,12 @@
 
 [English Guide](#english-guide) | [คู่มือการใช้งานภาษาไทย](#คู่มือการใช้งานฉบับสมบูรณ์-ภาษาไทย)
 
+> **TL;DR — เริ่มใช้งานใน 2 คำสั่ง**
+> - **เครื่องเดียว (Standalone):** `crux init` → `crux scan --diff`
+> - **เครื่องแม่ (Host Server):** `crux init` *(สุ่มรหัสให้เอง)* → `crux serve --host 0.0.0.0 --ephemeral`
+> - **เครื่องลูก (Client PC):** `crux login http://<HOST_IP>:4815` → `crux scan --diff`
+> - **งงหรือติดขั้นตอน?** พิมพ์ **`crux help`** หรือ **`crux doctor`** ได้ตลอดเวลา
+
 ---
 
 ## English Guide
@@ -68,7 +74,25 @@ Measured on an RTX 3050 Ti Laptop GPU (4 GB VRAM) using `qwen2.5-coder:7b` via l
 
 ### Installation & Quickstart
 
-Requires Rust stable (`rustc` / `cargo`).
+#### Option 1: One-Line Installer (No Git, No Rust, No Node)
+
+*Windows (PowerShell):*
+```powershell
+irm https://raw.githubusercontent.com/Tanagon492547/crunx-cli/main/install.ps1 | iex
+```
+
+*Linux / macOS:*
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tanagon492547/crunx-cli/main/install.sh | sh
+```
+
+#### Option 2: npm (No Git, No Rust)
+
+```bash
+npm install -g crunx-cli
+```
+
+#### Option 3: Build from Source (Rust stable)
 
 ```bash
 # Build optimized release binary (target/release/crux or crux.exe)
@@ -105,7 +129,9 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 
 | Command | Description |
 | :--- | :--- |
-| `crux init [--force]` | Scan CPU/RAM/GPU VRAM and initialize `~/.crux/config.toml`. |
+| `crux init [--force] [--rotate-token]` | Scan CPU/RAM/GPU VRAM, initialize `~/.crux/config.toml`, and auto-generate `~/.crux/server.token`. |
+| `crux login <SERVER_URL>` | Log in to a remote CRUX Host, receive a session token (`session_ttl_days`), and save it automatically (`~/.crux/session.token`). |
+| `crux logout` | Revoke the active remote session and reset `server_url`. |
 | `crux doctor` | Run diagnostics: hardware, live Pre-Flight RAM/VRAM, config/secret rules, routing, provider reachability, `UE-06` hygiene, SQLite queue, and static/CVE scanners. |
 | `crux scan [TARGET]` | Hybrid 0-token + AI scan (`--diff`, `--dry-run`, `--focus all\|security\|test\|perf`, `--route scan\|deep-audit\|summarize`, `--deep`, `--format md\|json`, `--ephemeral`). |
 | `crux status [JOB_ID]` | Inspect job progress, chunk checkpoints, or `waiting_resources` status. |
@@ -132,9 +158,13 @@ deep_audit = "claude_deep"
 ```
 
 ```bash
-# Team Daemon (mandatory Bearer auth even on 127.0.0.1)
-export CRUX_SERVER_TOKEN="<your-random-token>"   # PowerShell: $env:CRUX_SERVER_TOKEN = "<your-random-token>"
-crux serve --host 127.0.0.1 --port 4815 --ephemeral
+# Host Server (auto-generates ~/.crux/server.token on `crux init`; env CRUX_SERVER_TOKEN still overrides)
+crux init
+crux serve --host 0.0.0.0 --port 4815 --ephemeral
+
+# Client PC (web-style login — stores session token automatically until `session_ttl_days` expires)
+crux login http://<HOST_IP>:4815
+crux scan --diff
 ```
 
 On high-spec multi-worker Ollama hosts (`concurrency > 1`), set `OLLAMA_NUM_PARALLEL=<concurrency>` on the Ollama server; `crux doctor` and `crux serve` automatically remind you if it is unset or lower.
@@ -150,7 +180,24 @@ On high-spec multi-worker Ollama hosts (`concurrency > 1`), set `OLLAMA_NUM_PARA
 - **Local LLM Server** อย่างใดอย่างหนึ่ง เช่น [Ollama](https://ollama.com/) (ค่าเริ่มต้น `http://127.0.0.1:11434/v1`), LM Studio, llama.cpp หรือ vLLM
 - *(ไม่บังคับ)* เครื่องมือ static scan: `semgrep`, `gitleaks`, `osv-scanner` — หากยังไม่ติดตั้ง CRUX จะข้ามให้อัตโนมัติอย่างสุภาพ และยังมีตัวอ่าน lockfile (`Cargo.lock`, `package-lock.json`, `requirements.txt`, `go.mod`) ยิง OSV.dev API แบบ 0 Token ให้ในตัว
 
-**ติดตั้งจากซอร์สโค้ด:**
+**วิธีที่ 1 — ติดตั้งบรรทัดเดียว (แนะนำ! ไม่ต้องมี Git, Rust หรือ Node):**
+
+*Windows (PowerShell):*
+```powershell
+irm https://raw.githubusercontent.com/Tanagon492547/crunx-cli/main/install.ps1 | iex
+```
+
+*Linux / macOS:*
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tanagon492547/crunx-cli/main/install.sh | sh
+```
+
+**วิธีที่ 2 — ติดตั้งผ่าน npm (ไม่ต้องมี Git หรือ Rust):**
+```bash
+npm install -g crunx-cli
+```
+
+**วิธีที่ 3 — ติดตั้งจากซอร์สโค้ด (สำหรับนักพัฒนาที่มี Rust):**
 
 *Windows (PowerShell):*
 ```powershell
@@ -307,23 +354,29 @@ export GEMINI_API_KEY="<your-gemini-key>"
 
 ---
 
-### 7. การเปิดใช้งานแบบทีม (`crux serve` & Remote CLI Mode B)
+### 7. การเปิดใช้งานแบบทีม (`crux serve` & `crux login` — เหมือน Login บนเว็บ)
 
-**เครื่อง Server (มี GPU แรงกลางทีม):**
+**เครื่องแม่ (ตั้งครั้งเดียว):**
 ```powershell
-# PowerShell (บังคับตั้ง CRUX_SERVER_TOKEN เสมอ แม้ bind 127.0.0.1)
-$env:CRUX_SERVER_TOKEN = "<your-random-token>"
-crux serve --host 127.0.0.1 --port 4815 --ephemeral
+crux init                                     # สร้าง config + สุ่ม Host Passphrase ลง ~/.crux/server.token ให้อัตโนมัติ
+crux serve --host 0.0.0.0 --port 4815 --ephemeral
 ```
+*(หากต้องการเปลี่ยนรหัส Host ใหม่ ให้รัน `crux init --rotate-token`)*
 
 > **ข้อแนะนำสำหรับ Server สเปกสูง (`concurrency > 1`):**
 > ตั้ง `OLLAMA_NUM_PARALLEL=<จำนวนคิว>` บนเครื่องที่รัน Ollama เพื่อให้ทำงานขนานกันจริง (คำสั่ง `crux doctor` และ `crux serve` จะแจ้งเตือนให้หากยังไม่ได้ตั้ง)
 > หาก bind ออกนอกเครื่อง (`0.0.0.0` หรือ IP วง LAN) ควรวางหลัง Tailscale, WireGuard หรือ SSH Tunnel เพื่อความปลอดภัย
 
-**เครื่องลูก (Client):**
-1. เพิ่ม `server_url = "http://<host>:4815"` ใน `~/.crux/config.toml`
-2. ตั้ง `CRUX_SERVER_TOKEN` ค่าเดียวกับ Server ใน Environment Variable
-3. รัน `crux scan` และ `crux queue` ตามปกติ — ระบบจะสลับเป็น **Remote Mode B** อัตโนมัติ (เซ็นเซอร์ข้อมูลและตัด `abs_path` ฝั่งเครื่องลูกก่อนส่ง แล้วตรวจ Receipt Verifier กับไฟล์จริงบนเครื่องลูกหลังรับผล)
+**เครื่องลูก (Login ครั้งเดียว ใช้ได้ยาวตาม `session_ttl_days = 30`):**
+```powershell
+crux login http://<IP_เครื่องแม่>:4815
+```
+1. ระบบจะถามรหัส Host Passphrase (จากไฟล์ `~/.crux/server.token` บนเครื่องแม่)
+2. เครื่องแม่จะออก **Session Token เฉพาะเครื่องลูก** พร้อมวันหมดอายุ (เก็บเฉพาะ SHA-256 hash ลง SQLite)
+3. เครื่องลูกจะบันทึก `server_url` และเก็บ Session Token ลง `~/.crux/session.token` (`0600`) ให้อัตโนมัติ — **ไม่ต้องเขียน PowerShell ตั้ง env var เองอีกแล้ว!**
+4. จากนั้นใช้ `crux queue` และ `crux scan --diff` ได้ทุกเมื่อ และใช้ `crux logout` เมื่อต้องการยกเลิก session
+
+*(หมายเหตุ: ยังรองรับ override ด้วย env `CRUX_SERVER_TOKEN` สำหรับ CI/Docker เหมือนเดิม 100%)*
 
 ---
 

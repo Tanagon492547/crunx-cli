@@ -47,6 +47,48 @@ pub fn default_machine_config_path() -> Result<PathBuf> {
     Ok(crux_home_dir()?.join("config.toml"))
 }
 
+pub fn default_server_token_path() -> Result<PathBuf> {
+    Ok(crux_home_dir()?.join("server.token"))
+}
+
+pub fn default_session_token_path() -> Result<PathBuf> {
+    Ok(crux_home_dir()?.join("session.token"))
+}
+
+pub fn generate_random_hex_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("OS CSPRNG error while generating token: {e}"))?;
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub fn write_secret_token_file(path: &Path, token: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+        enforce_owner_only_dir(parent);
+    }
+    fs::write(path, token.trim())
+        .with_context(|| format!("Failed to write token file {}", path.display()))?;
+    enforce_owner_only_file(path);
+    Ok(())
+}
+
+pub fn read_secret_token_file(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
@@ -143,7 +185,7 @@ pub fn save_machine_config(path: &Path, cfg: &MachineConfig, force: bool) -> Res
     }
 
     let serialized = toml::to_string_pretty(cfg).context("Failed to serialize MachineConfig")?;
-    let header = "# CRUX Machine Config — LOCAL ONLY (never commit to Git)\n# Keep API keys in environment variables via `api_key_env`.\n\n";
+    let header = "# CRUX Machine Config — LOCAL ONLY (never commit to Git)\n# Keep API keys in environment variables via `api_key_env`.\n# Optional: set `server_url` via `crux login http://<HOST_IP>:4815` or uncomment below.\n# server_url = \"http://127.0.0.1:4815\"\n\n";
     fs::write(path, format!("{header}{serialized}"))
         .with_context(|| format!("Failed to write config to {}", path.display()))?;
     enforce_owner_only_file(path);

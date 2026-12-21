@@ -67,6 +67,7 @@ pub struct OrchestratorInput<'a> {
     pub focus: ScanFocus,
     pub context_budget_tokens: usize,
     pub max_output_tokens: usize,
+    pub on_progress: Option<&'a (dyn Fn(&str) + Send + Sync)>,
 }
 
 #[derive(Debug, Clone)]
@@ -242,7 +243,30 @@ pub async fn run_hybrid_scan(
             temperature: 0.1,
         };
 
-        let resp = provider.complete(&req).await?;
+        let resp = if let Some(cb) = input.on_progress {
+            let chunk_label = format!(
+                "Scanning chunk {}/{} [{}]",
+                task.chunk_index + 1,
+                plan.len(),
+                task.kind.label()
+            );
+            cb(&format!("{chunk_label} via {}...", provider.model()));
+            let started = std::time::Instant::now();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.tick().await; // consume immediate first tick
+            let call = provider.complete(&req);
+            tokio::pin!(call);
+            loop {
+                tokio::select! {
+                    res = &mut call => break res?,
+                    _ = ticker.tick() => {
+                        cb(&format!("{chunk_label}... ({}s elapsed)", started.elapsed().as_secs()));
+                    }
+                }
+            }
+        } else {
+            provider.complete(&req).await?
+        };
         executed += 1;
         resolved_model = resp.model;
         total_prompt_tokens += resp.prompt_tokens.unwrap_or(task.estimated_tokens);
@@ -274,6 +298,9 @@ pub async fn run_hybrid_scan(
     let mut findings = merge_and_dedupe_findings(input.static_findings, &ai_findings);
     let mut test_cases = dedupe_test_cases(&ai_tests);
     let unverified_count = if let Some(root) = input.project_root {
+        if let Some(cb) = input.on_progress {
+            cb("Verifying receipts on disk (0-token)...");
+        }
         crate::core::verifier::verify_receipts(root, &mut findings, &mut test_cases).unverified_count
     } else {
         0

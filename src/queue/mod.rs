@@ -1,6 +1,7 @@
 mod lifecycle;
 pub mod model;
 mod query;
+pub mod sessions;
 pub mod store;
 #[cfg(test)]
 mod tests;

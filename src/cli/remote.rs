@@ -23,6 +23,10 @@ pub async fn submit_and_wait(
         .build()
         .context("Failed to initialize HTTP client for remote CRUX server")?;
 
+    if !quiet {
+        eprintln!("[crux remote] Submitting redacted context to {base}...");
+    }
+
     let resp = client
         .post(format!("{base}/api/jobs"))
         .bearer_auth(token)
@@ -58,8 +62,11 @@ pub async fn submit_and_wait(
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(30));
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_sec.max(30));
     let poll_url = format!("{base}/api/jobs/{}", ticket.job_id);
+    let mut last_state = String::new();
+    let mut last_heartbeat = Instant::now();
 
     loop {
         if Instant::now() >= deadline {
@@ -91,6 +98,13 @@ pub async fn submit_and_wait(
 
         match state.status.as_str() {
             "completed" => {
+                if !quiet {
+                    eprintln!(
+                        "[crux remote] Job `{}` completed on server ({}s).",
+                        state.job_id,
+                        started.elapsed().as_secs()
+                    );
+                }
                 return state.report.context(
                     "Remote job completed, but server returned no report payload (ephemeral report may already be retrieved).",
                 );
@@ -104,6 +118,24 @@ pub async fn submit_and_wait(
                 );
             }
             _ => {
+                if !quiet {
+                    let sig = format!(
+                        "{}|{}|{}/{}",
+                        state.status, state.current_step, state.completed_chunks, state.total_chunks
+                    );
+                    if sig != last_state || last_heartbeat.elapsed() >= Duration::from_secs(5) {
+                        eprintln!(
+                            "[crux remote] Status: {} — {} ({}/{} chunks, {}s elapsed)...",
+                            state.status,
+                            state.current_step,
+                            state.completed_chunks,
+                            state.total_chunks,
+                            started.elapsed().as_secs()
+                        );
+                        last_state = sig;
+                        last_heartbeat = Instant::now();
+                    }
+                }
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         }

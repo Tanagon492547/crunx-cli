@@ -51,13 +51,24 @@ pub fn print_neofetch_summary(report: &ScanReport, saved_md: Option<&Path>, quie
     ];
 
     let mascot_lines: Vec<&str> = MASCOT_BRAILLE.lines().collect();
+    let mascot_width = mascot_lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(30);
     let rows = mascot_lines.len().max(info_lines.len());
+    let info_offset = mascot_lines.len().saturating_sub(info_lines.len()) / 2;
 
     println!();
     for idx in 0..rows {
         let left = mascot_lines.get(idx).copied().unwrap_or("");
-        let right = info_lines.get(idx).map(String::as_str).unwrap_or("");
-        println!("  {:<30}  {}", left.cyan(), right);
+        let pad = " ".repeat(mascot_width.saturating_sub(left.chars().count()));
+        let right = idx
+            .checked_sub(info_offset)
+            .and_then(|i| info_lines.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        println!("  {}{pad}  {}", left.cyan(), right);
     }
     println!();
 }

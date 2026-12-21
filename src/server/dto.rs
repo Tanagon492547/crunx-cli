@@ -71,3 +71,18 @@ pub struct QueueEntry {
 pub struct QueueListResponse {
     pub jobs: Vec<QueueEntry>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub actor: String,
+    pub device_name: String,
+    pub passphrase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub session_token: String,
+    pub expires_at: String,
+    pub ttl_days: u32,
+    pub server_version: String,
+}

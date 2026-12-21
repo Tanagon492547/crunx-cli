@@ -23,7 +23,7 @@ CRUX is engineered around **zero-leak reporting**, **secret shielding**, and **m
 - **Masked static findings:** Gitleaks findings mask raw secret values as `***` in intermediate JSON and rendered reports.
 
 ### 3. Zero-Retention Team Daemon (`crux serve`)
-- **Mandatory Bearer auth:** `crux serve` refuses to start unless `CRUX_SERVER_TOKEN` (or configured `auth_token_env`) is set, even when bound to `127.0.0.1`. Tokens are compared in constant time.
+- **Mandatory Bearer auth & hashed sessions:** `crux serve` refuses to start without a Host passphrase (`CRUX_SERVER_TOKEN` env var or auto-generated owner-only `~/.crux/server.token`). Client machines authenticate via `POST /api/auth/login` (`crux login`) to receive a per-device session token stored in `~/.crux/session.token` (`0600`). Only **SHA-256 hashes** of session tokens are stored in SQLite (`sessions` table), bounded by `session_ttl_days` (default `30`), and revocable via `POST /api/auth/logout` (`crux logout`). Tokens are compared in constant time.
 - **Abuse controls:** Built-in fixed-window rate limiter (`429 Too Many Requests` with `Retry-After`) and request body size limit (`413 Payload Too Large`).
 - **Mode B privacy:** Remote clients run 0-token distillation, AST skeletonization, and static/CVE scanning locally, transmitting redacted code nodes **without** `abs_path`. Receipt verification runs locally on the client disk.
 - **Zero-retention logs & `--ephemeral`:** Daemon logs record job metadata only (never source code, briefs, or secrets). With `--ephemeral`, reports remain strictly in memory and are deleted after the first retrieval (subsequent reads return `410 Gone`).

@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod doctor;
 pub mod init;
 pub mod queue;
@@ -14,11 +15,20 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::providers::routing::RoutingRole;
 
+const QUICK_START_HELP: &str = "\
+Quick Start:
+  Standalone (1 PC) : crux init  ->  crux scan --diff
+  Host Server       : crux init  ->  crux serve --host 0.0.0.0 --ephemeral
+  Client PC         : crux login http://<HOST_IP>:4815  ->  crux scan --diff
+
+Need help? Run `crux doctor` to check your setup, or `crux help <command>` for details.";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "crux",
     version,
     about = "CRUX — Self-Hosted Local AI Gateway & State-Driven DevSecOps Orchestrator",
+    after_help = QUICK_START_HELP,
     propagate_version = true
 )]
 pub struct Cli {
@@ -74,12 +84,29 @@ pub enum ReportFormat {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Scan local hardware (RAM/VRAM) and initialize ~/.crux/config.toml
+    /// Scan local hardware (RAM/VRAM), initialize config & auto-generate Host passphrase
     Init {
         /// Overwrite existing machine config if present
         #[arg(long)]
         force: bool,
+
+        /// Regenerate ~/.crux/server.token (invalidates old Host passphrase)
+        #[arg(long)]
+        rotate_token: bool,
     },
+
+    /// Log in to a remote CRUX Host server and save a session token automatically
+    Login {
+        /// Remote Host URL (e.g. http://192.168.1.10:4815)
+        server_url: String,
+
+        /// Host passphrase (optional; prompts interactively when omitted)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+
+    /// Revoke the active remote session and reset server_url
+    Logout,
 
     /// Verify providers, static scanners, permissions, and repo safety (UE-06)
     Doctor,
@@ -192,7 +219,19 @@ pub enum Commands {
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Init { force } => init::execute(force, cli.quiet)?,
+        Commands::Init {
+            force,
+            rotate_token,
+        } => init::execute(force, rotate_token, cli.quiet)?,
+        Commands::Login {
+            server_url,
+            passphrase,
+        } => {
+            auth::execute_login(server_url, passphrase, cli.quiet, cli.actor, cli.root).await?;
+        }
+        Commands::Logout => {
+            auth::execute_logout(cli.quiet).await?;
+        }
         Commands::Doctor => doctor::execute(cli.quiet, cli.root).await?,
         Commands::Scan {
             target,
@@ -270,9 +309,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_ten_subcommands() {
+    fn parses_all_twelve_subcommands_and_help_cheat_sheet() {
         let cases: &[&[&str]] = &[
-            &["crux", "init", "--force"],
+            &["crux", "init", "--force", "--rotate-token"],
+            &["crux", "login", "http://127.0.0.1:4815"],
+            &["crux", "logout"],
             &["crux", "doctor"],
             &["crux", "scan", "src", "--diff", "--dry-run", "--focus", "security", "--ephemeral"],
             &["crux", "status", "job-123"],
@@ -288,6 +329,11 @@ mod tests {
             let parsed = Cli::try_parse_from(*args);
             assert!(parsed.is_ok(), "failed to parse {:?}: {:?}", args, parsed.err());
         }
+
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Quick Start"));
+        assert!(help.contains("crux login"));
     }
 
     #[test]

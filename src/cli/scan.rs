@@ -9,7 +9,7 @@ use crate::cli::remote;
 use crate::cli::ui::print_neofetch_summary;
 use crate::cli::{ReportFormat, ScanFocus};
 use crate::config::load_effective_for_root;
-use crate::config::machine::resolve_server_token;
+use crate::config::machine::resolve_client_token;
 use crate::core::distiller::{distill_state_files, DistilledBrief};
 use crate::core::drift::{check_state_drift, DriftStatus};
 use crate::core::graph::{build_dependency_graph, DependencyGraph};
@@ -99,6 +99,26 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         bail!("No supported source files matched the scan scope.");
     }
 
+    if !opts.quiet {
+        let route_label = match resolve_route(&effective.machine, opts.route) {
+            Ok(r) => format!(
+                "{} -> {} ({})",
+                r.role.as_str(),
+                r.provider_name,
+                if r.is_cloud { "Cloud" } else { "Local" }
+            ),
+            Err(_) => opts.route.as_str().to_string(),
+        };
+        let total_est = brief.estimated_tokens + graph.total_code_tokens;
+        eprintln!(
+            "[crux] Preparing context: {} file(s) (~{} tokens) | route: {}",
+            graph.nodes.len(),
+            total_est,
+            route_label
+        );
+        eprintln!("[crux] Running 0-token static & CVE scanners...");
+    }
+
     // 1. 0-Token Static & CVE Scanners First (always runs locally on client machine)
     let static_target = opts
         .target
@@ -122,7 +142,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
 
     // 2. Remote Mode B: transmit ONLY redacted context (no `abs_path`) to `crux serve`
     let (report, markdown, saved) = if let Some(ref server_url) = effective.machine.server_url {
-        let token = resolve_server_token(&effective.machine.server)?;
+        let token = resolve_client_token(&effective.machine.server)?;
         let remote_req = SubmitJobRequest {
             project_id: project_id.clone(),
             actor: actor.name.clone(),
@@ -159,6 +179,9 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .await?;
 
         // Client runs 0-Token Receipt Verifier against real local files.
+        if !opts.quiet {
+            eprintln!("[crux remote] Verifying receipts locally (0-token)...");
+        }
         verify_receipts(&project_root, &mut report.findings, &mut report.test_cases);
 
         let markdown = MarkdownReporter.render(&report);
@@ -205,6 +228,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                 focus: opts.focus,
                 route: opts.route,
                 ephemeral: opts.ephemeral,
+                quiet: opts.quiet,
                 brief,
                 graph,
                 static_findings,

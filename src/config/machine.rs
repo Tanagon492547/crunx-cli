@@ -139,6 +139,7 @@ pub struct ServerConfig {
     pub auth_token_env: String,
     pub rate_limit_per_minute: u32,
     pub max_request_mb: usize,
+    pub session_ttl_days: u32,
     /// Captured solely to reject raw secrets in config files (Rule #4).
     #[serde(default, skip_serializing)]
     pub auth_token: Option<String>,
@@ -150,6 +151,7 @@ impl Default for ServerConfig {
             auth_token_env: "CRUX_SERVER_TOKEN".to_string(),
             rate_limit_per_minute: 30,
             max_request_mb: 2,
+            session_ttl_days: 30,
             auth_token: None,
         }
     }
@@ -241,15 +243,47 @@ impl MachineConfig {
     }
 }
 
-/// Resolves mandatory Bearer token for `crux serve` / remote CLI strictly from env (D6).
+/// Resolves mandatory Host Master Token for `crux serve` (env var first, then `~/.crux/server.token`).
 pub fn resolve_server_token(cfg: &ServerConfig) -> Result<String> {
     let env_name = &cfg.auth_token_env;
-    match std::env::var(env_name) {
-        Ok(val) if !val.trim().is_empty() => Ok(val),
-        _ => bail!(
-            "Server auth token missing: environment variable '{env_name}' is not set or empty. Set it before running `crux serve` or remote CLI commands (e.g. PowerShell: `$env:{env_name} = \"<your-random-token>\"`)."
-        ),
+    if let Ok(val) = std::env::var(env_name) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
     }
+    if let Ok(token_path) = crate::config::default_server_token_path() {
+        if let Some(val) = crate::config::read_secret_token_file(&token_path) {
+            return Ok(val);
+        }
+    }
+    bail!(
+        "Server auth token missing. Run `crux init` to auto-generate ~/.crux/server.token, or set environment variable '{env_name}'."
+    )
+}
+
+/// Resolves Client Bearer token: env var -> `~/.crux/session.token` (`crux login`) -> `~/.crux/server.token`.
+pub fn resolve_client_token(cfg: &ServerConfig) -> Result<String> {
+    let env_name = &cfg.auth_token_env;
+    if let Ok(val) = std::env::var(env_name) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Ok(session_path) = crate::config::default_session_token_path() {
+        if let Some(val) = crate::config::read_secret_token_file(&session_path) {
+            return Ok(val);
+        }
+    }
+    if let Ok(server_path) = crate::config::default_server_token_path() {
+        if let Some(val) = crate::config::read_secret_token_file(&server_path) {
+            return Ok(val);
+        }
+    }
+    bail!(
+        "Not logged in to remote CRUX server. Run `crux login <SERVER_URL>` first (or set '{env_name}')."
+    )
 }
 
 fn is_valid_env_var_name(value: &str) -> bool {

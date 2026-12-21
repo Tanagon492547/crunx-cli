@@ -452,6 +452,7 @@ fn spawn_background_scan(job: BackgroundScanJob) {
                 focus: job.focus,
                 route: job.route,
                 ephemeral: job.ephemeral,
+                quiet: true,
                 brief: job.brief,
                 graph: job.graph,
                 static_findings,

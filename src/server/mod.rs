@@ -26,6 +26,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     let max_bytes = state.effective.machine.server.max_request_mb.max(1) * 1024 * 1024;
     Router::new()
         .route("/api/health", get(routes::health))
+        .route("/api/auth/login", post(routes::auth_login))
+        .route("/api/auth/logout", post(routes::auth_logout))
         .route("/api/jobs", post(routes::submit_job))
         .route("/api/jobs/{id}", get(routes::get_job_status))
         .route("/api/queue", get(routes::get_queue))
