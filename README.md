@@ -2,7 +2,7 @@
 
 **Self-Hosted Local AI Gateway & State-Driven DevSecOps Orchestrator**
 
-[![CI](https://github.com/Tanagon492547/crux-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/Tanagon492547/crux-cli/actions/workflows/ci.yml)
+[![CI](https://github.com/Tanagon492547/crunx-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/Tanagon492547/crunx-cli/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![Offline-First](https://img.shields.io/badge/Reports-100%25%20Offline-success.svg)](SECURITY.md)
