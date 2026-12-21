@@ -1,0 +1,176 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+
+use crate::core::skeleton::SupportedLanguage;
+
+/// Resolves local imports from `file_path` strictly inside `canonical_root` (UE-02 guard).
+pub fn resolve_local_imports(
+    file_path: &Path,
+    source: &str,
+    canonical_root: &Path,
+) -> Vec<PathBuf> {
+    let Some(lang) = SupportedLanguage::from_path(file_path) else {
+        return Vec::new();
+    };
+
+    let candidates = match lang {
+        SupportedLanguage::Rust => collect_rust_candidates(file_path, source, canonical_root),
+        SupportedLanguage::TypeScript
+        | SupportedLanguage::Tsx
+        | SupportedLanguage::JavaScript => collect_js_ts_candidates(file_path, source),
+        SupportedLanguage::Python => collect_python_candidates(file_path, source),
+        SupportedLanguage::Go => Vec::new(),
+    };
+
+    let current_canonical = fs::canonicalize(file_path).ok();
+    let mut resolved = BTreeSet::new();
+
+    for cand in candidates {
+        let Ok(canon) = fs::canonicalize(&cand) else {
+            continue;
+        };
+        if !canon.is_file() {
+            continue;
+        }
+        // Strict root boundary enforcement (UE-02): never traverse outside project_root.
+        if !canon.starts_with(canonical_root) {
+            continue;
+        }
+        if current_canonical.as_ref() == Some(&canon) {
+            continue;
+        }
+        resolved.insert(canon);
+    }
+
+    resolved.into_iter().collect()
+}
+
+fn collect_rust_candidates(file_path: &Path, source: &str, root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let parent_dir = file_path.parent().unwrap_or(root);
+    let src_dir = root.join("src");
+
+    // 1. `mod foo;`
+    if let Ok(re) = Regex::new(r"(?m)^\s*(?:pub\s+)?mod\s+([a-zA-Z0-9_]+)\s*;") {
+        for cap in re.captures_iter(source) {
+            let name = &cap[1];
+            out.push(parent_dir.join(format!("{name}.rs")));
+            out.push(parent_dir.join(name).join("mod.rs"));
+        }
+    }
+
+    // 2. `use crate::seg1::seg2...`
+    if let Ok(re) = Regex::new(r"\buse\s+crate::([a-zA-Z0-9_:]+)") {
+        for cap in re.captures_iter(source) {
+            let segments: Vec<&str> = cap[1].split("::").filter(|s| !s.is_empty()).collect();
+            for depth in (1..=segments.len()).rev() {
+                let mut base = src_dir.clone();
+                for seg in &segments[..depth] {
+                    base.push(seg);
+                }
+                out.push(base.with_extension("rs"));
+                out.push(base.join("mod.rs"));
+            }
+        }
+    }
+
+    // 3. `use super::foo`
+    if let Ok(re) = Regex::new(r"\buse\s+super::([a-zA-Z0-9_]+)") {
+        if let Some(grandparent) = parent_dir.parent() {
+            for cap in re.captures_iter(source) {
+                let name = &cap[1];
+                out.push(parent_dir.join(format!("{name}.rs")));
+                out.push(grandparent.join(format!("{name}.rs")));
+                out.push(grandparent.join(name).join("mod.rs"));
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_js_ts_candidates(file_path: &Path, source: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(parent) = file_path.parent() else {
+        return out;
+    };
+
+    let patterns = [
+        r#"(?:import|export)\s+[^;\n]*?\s+from\s+['"](\.[^'"]+)['"]"#,
+        r#"require\(\s*['"](\.[^'"]+)['"]\s*\)"#,
+    ];
+
+    for pat in patterns {
+        if let Ok(re) = Regex::new(pat) {
+            for cap in re.captures_iter(source) {
+                let rel = &cap[1];
+                let base = parent.join(rel);
+                out.push(base.clone());
+                for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs"] {
+                    out.push(base.with_extension(ext));
+                    out.push(base.join(format!("index.{ext}")));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_python_candidates(file_path: &Path, source: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(parent) = file_path.parent() else {
+        return out;
+    };
+
+    if let Ok(re) = Regex::new(r"(?m)^\s*from\s+(\.+)([a-zA-Z0-9_.]*)\s+import\b") {
+        for cap in re.captures_iter(source) {
+            let dots = cap[1].len();
+            let mut base = parent.to_path_buf();
+            for _ in 1..dots {
+                if let Some(up) = base.parent() {
+                    base = up.to_path_buf();
+                }
+            }
+            for seg in cap[2].split('.').filter(|s| !s.is_empty()) {
+                base.push(seg);
+            }
+            out.push(base.with_extension("py"));
+            out.push(base.join("__init__.py"));
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolves_rust_and_ts_imports_and_blocks_root_escape() {
+        let outer = tempdir().unwrap();
+        let outside_secret = outer.path().join("outside.ts");
+        fs::write(&outside_secret, "export const secret = 1;").unwrap();
+
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let helper_ts = repo.join("src").join("helper.ts");
+        let entry_ts = repo.join("src").join("entry.ts");
+        fs::write(&helper_ts, "export function ok() {}").unwrap();
+        let ts_src = r#"
+import { ok } from './helper';
+import { secret } from '../../outside';
+"#;
+        fs::write(&entry_ts, ts_src).unwrap();
+
+        let canon_root = fs::canonicalize(&repo).unwrap();
+        let deps = resolve_local_imports(&entry_ts, ts_src, &canon_root);
+
+        assert_eq!(deps, vec![fs::canonicalize(&helper_ts).unwrap()]);
+    }
+}

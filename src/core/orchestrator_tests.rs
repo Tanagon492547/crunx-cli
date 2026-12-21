@@ -1,0 +1,273 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::Result;
+use tempfile::tempdir;
+
+use crate::cli::ScanFocus;
+use crate::config::machine::QueueConfig;
+use crate::core::distiller::DistilledBrief;
+use crate::core::graph::{DependencyGraph, GraphNode};
+use crate::core::orchestrator::{
+    merge_and_dedupe_findings, plan_micro_tasks, run_hybrid_scan, OrchestratorInput,
+};
+use crate::providers::{BoxFuture, LlmProvider, LlmRequest, LlmResponse};
+use crate::queue::model::NewJobRequest;
+use crate::queue::QueueManager;
+use crate::reporters::model::{
+    Finding, FindingCategory, FindingSource, LlmScanPayload, ScenarioType, Severity, TestCase,
+};
+
+struct CountingMockProvider {
+    calls: AtomicUsize,
+    replies: Vec<String>,
+}
+
+impl CountingMockProvider {
+    fn new(replies: Vec<String>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            replies,
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl LlmProvider for CountingMockProvider {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn model(&self) -> &str {
+        "mock-local:7b"
+    }
+
+    fn complete<'a>(&'a self, _req: &'a LlmRequest) -> BoxFuture<'a, Result<LlmResponse>> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let content = self
+            .replies
+            .get(idx)
+            .or_else(|| self.replies.last())
+            .cloned()
+            .unwrap_or_else(|| r#"{"findings":[],"test_cases":[]}"#.to_string());
+
+        Box::pin(async move {
+            Ok(LlmResponse {
+                content,
+                prompt_tokens: Some(400),
+                completion_tokens: Some(80),
+                model: "mock-local:7b".to_string(),
+            })
+        })
+    }
+}
+
+fn sample_brief() -> DistilledBrief {
+    DistilledBrief {
+        content: "## Non-Negotiable Rules\n- NEVER store raw API keys in config.\n".to_string(),
+        raw_tokens: 40,
+        estimated_tokens: 25,
+        redactions_count: 0,
+        sources_used: vec!["CLAUDE.md".to_string()],
+        truncated: false,
+    }
+}
+
+fn sample_graph(node_tokens: &[usize]) -> DependencyGraph {
+    let nodes = node_tokens
+        .iter()
+        .enumerate()
+        .map(|(i, &tok)| GraphNode {
+            rel_path: format!("src/mod_{i}.rs"),
+            abs_path: PathBuf::from(format!("src/mod_{i}.rs")),
+            hop: if i == 0 { 0 } else { 1 },
+            estimated_tokens: tok,
+            content: "x".repeat(tok * 4),
+            is_skeleton: i > 0,
+        })
+        .collect();
+
+    let total: usize = node_tokens.iter().sum();
+    DependencyGraph {
+        nodes,
+        raw_code_tokens: total,
+        total_code_tokens: total,
+        redactions_count: 0,
+        skipped_files: 0,
+    }
+}
+
+#[test]
+fn plans_multiple_chunks_when_files_exceed_context_budget() {
+    let brief = sample_brief();
+    let graph = sample_graph(&[900, 900, 900]);
+    let plan = plan_micro_tasks(&brief, &[], &[], &graph, ScanFocus::All, 2000);
+
+    // 3 files of 900 tokens under ~1600 code budget => 3 code groups x 2 tasks (Security + Test) = 6
+    assert!(plan.len() >= 4);
+    assert!(plan.iter().all(|t| t.estimated_tokens <= 2000));
+}
+
+#[test]
+fn deduplicates_static_and_ai_findings_and_sorts_p0_to_p3() {
+    let static_f = vec![
+        Finding {
+            id: "GITLEAKS-001".to_string(),
+            severity: Severity::P0,
+            source: FindingSource::Static,
+            category: FindingCategory::Security,
+            file: "src/auth.rs".to_string(),
+            line: Some(10),
+            title: "Hardcoded Secret".to_string(),
+            description: "Redacted ***".to_string(),
+            fix_suggestion: "Rotate".to_string(),
+            evidence: None,
+        },
+        Finding {
+            id: "SEMGREP-001".to_string(),
+            severity: Severity::P1,
+            source: FindingSource::Static,
+            category: FindingCategory::Security,
+            file: "src/db.rs".to_string(),
+            line: Some(25),
+            title: "SQLi".to_string(),
+            description: "Raw SQL".to_string(),
+            fix_suggestion: "Bind params".to_string(),
+            evidence: None,
+        },
+    ];
+    let ai_f = vec![
+        Finding {
+            id: "AI-DUP".to_string(),
+            severity: Severity::P2,
+            source: FindingSource::Ai,
+            category: FindingCategory::Security,
+            file: "src/db.rs".to_string(),
+            line: Some(26), // within same 3-line bucket as static P1 -> deduplicated keeping P1!
+            title: "Possible SQL issue".to_string(),
+            description: "Check query".to_string(),
+            fix_suggestion: "Escape".to_string(),
+            evidence: None,
+        },
+        Finding {
+            id: "AI-PERF".to_string(),
+            severity: Severity::P3,
+            source: FindingSource::Ai,
+            category: FindingCategory::Perf,
+            file: "src/loop.rs".to_string(),
+            line: Some(50),
+            title: "Minor clone".to_string(),
+            description: "Extra clone".to_string(),
+            fix_suggestion: "Borrow".to_string(),
+            evidence: None,
+        },
+    ];
+
+    let merged = merge_and_dedupe_findings(&static_f, &ai_f);
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].severity, Severity::P0);
+    assert_eq!(merged[1].severity, Severity::P1);
+    assert_eq!(merged[1].source, FindingSource::Static);
+    assert_eq!(merged[2].severity, Severity::P3);
+}
+
+#[tokio::test]
+async fn resumes_from_sqlite_checkpoint_and_combines_static_plus_ai() {
+    let dir = tempdir().unwrap();
+    let qm = QueueManager::open(&dir.path().join("queue.db"), QueueConfig::default()).unwrap();
+    let enq = qm
+        .enqueue(&NewJobRequest {
+            project_id: "demo-12345678".to_string(),
+            actor: "athen".to_string(),
+            project_name: "demo".to_string(),
+            target: "src/mod_0.rs".to_string(),
+            total_chunks: 2,
+        })
+        .unwrap();
+    let job_id = enq.ticket().job_id.clone();
+
+    // Pre-seed checkpoint for chunk 0 (Security pass) so orchestrator skips LLM call #0.
+    let cached_payload = LlmScanPayload {
+        findings: vec![Finding {
+            id: "AI-CACHED".to_string(),
+            severity: Severity::P1,
+            source: FindingSource::Ai,
+            category: FindingCategory::Bug,
+            file: "src/mod_0.rs".to_string(),
+            line: Some(4),
+            title: "Cached bug finding".to_string(),
+            description: "Restored from checkpoint".to_string(),
+            fix_suggestion: "Fix bounds".to_string(),
+            evidence: None,
+        }],
+        test_cases: Vec::new(),
+    };
+    qm.save_checkpoint(
+        &job_id,
+        0,
+        &serde_json::to_string(&cached_payload).unwrap(),
+        "security (1/2)",
+    )
+    .unwrap();
+
+    // Provider only gets called once (for chunk 1: Test pass).
+    let test_reply = serde_json::to_string(&LlmScanPayload {
+        findings: Vec::new(),
+        test_cases: vec![TestCase {
+            title: "Rejects empty input".to_string(),
+            target_file: "src/mod_0.rs".to_string(),
+            scenario_type: ScenarioType::Edge,
+            steps: vec!["Pass empty string".to_string()],
+            expected_result: "Returns Err".to_string(),
+            code_snippet: None,
+            evidence: None,
+        }],
+    })
+    .unwrap();
+
+    let provider = CountingMockProvider::new(vec![test_reply]);
+    let brief = sample_brief();
+    let graph = sample_graph(&[100]);
+    let static_lead = vec![Finding {
+        id: "GITLEAKS-001".to_string(),
+        severity: Severity::P0,
+        source: FindingSource::Static,
+        category: FindingCategory::Security,
+        file: "src/mod_0.rs".to_string(),
+        line: Some(12),
+        title: "Hardcoded Secret".to_string(),
+        description: "Redacted ***".to_string(),
+        fix_suggestion: "Rotate".to_string(),
+        evidence: None,
+    }];
+
+    let out = run_hybrid_scan(
+        OrchestratorInput {
+            project_root: dir.path(),
+            job_id: Some(&job_id),
+            brief: &brief,
+            graph: &graph,
+            static_findings: &static_lead,
+            focus: ScanFocus::All,
+            context_budget_tokens: 4096,
+            max_output_tokens: 512,
+        },
+        &provider,
+        Some(&qm),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out.micro_tasks_planned, 2);
+    assert_eq!(out.resumed_from_checkpoints, 1);
+    assert_eq!(out.micro_tasks_executed, 1);
+    assert_eq!(provider.call_count(), 1);
+    assert_eq!(out.findings.len(), 2);
+    assert_eq!(out.findings[0].severity, Severity::P0);
+    assert_eq!(out.findings[1].severity, Severity::P1);
+    assert_eq!(out.test_cases.len(), 1);
+    assert_eq!(qm.load_checkpoints(&job_id).unwrap().len(), 2);
+}

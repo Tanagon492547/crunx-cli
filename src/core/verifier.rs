@@ -1,0 +1,212 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::reporters::model::{Evidence, Finding, FindingSource, TestCase};
+
+const LINE_TOLERANCE: usize = 2;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerificationSummary {
+    pub verified_count: usize,
+    pub unverified_count: usize,
+}
+
+/// 0-Token Receipt Verifier (§4.5):
+/// Verifies every finding and test case against real files on disk within `project_root`
+/// so hallucinated file paths, line numbers, or code snippets are stamped `[UNVERIFIED]`.
+pub fn verify_receipts(
+    project_root: &Path,
+    findings: &mut [Finding],
+    test_cases: &mut [TestCase],
+) -> VerificationSummary {
+    let canonical_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let mut summary = VerificationSummary::default();
+
+    for finding in findings.iter_mut() {
+        let mut ev = finding.evidence.take().unwrap_or_else(|| Evidence {
+            file: finding.file.clone(),
+            line_start: finding.line,
+            line_end: finding.line,
+            snippet: None,
+            rule_id: None,
+            verified: false,
+        });
+        if ev.file.trim().is_empty() {
+            ev.file = finding.file.clone();
+        }
+
+        let is_static = finding.source == FindingSource::Static;
+        ev.verified = verify_evidence(&canonical_root, &ev, is_static);
+        if ev.verified {
+            summary.verified_count += 1;
+        } else {
+            summary.unverified_count += 1;
+        }
+        finding.evidence = Some(ev);
+    }
+
+    for tc in test_cases.iter_mut() {
+        let mut ev = tc.evidence.take().unwrap_or_else(|| Evidence {
+            file: tc.target_file.clone(),
+            line_start: None,
+            line_end: None,
+            snippet: None,
+            rule_id: None,
+            verified: false,
+        });
+        if ev.file.trim().is_empty() {
+            ev.file = tc.target_file.clone();
+        }
+
+        ev.verified = verify_evidence(&canonical_root, &ev, false);
+        if ev.verified {
+            summary.verified_count += 1;
+        } else {
+            summary.unverified_count += 1;
+        }
+        tc.evidence = Some(ev);
+    }
+
+    summary
+}
+
+fn verify_evidence(canonical_root: &Path, ev: &Evidence, is_static: bool) -> bool {
+    let raw_file = ev.file.trim();
+    if raw_file.is_empty() {
+        return false;
+    }
+
+    let candidate = {
+        let p = PathBuf::from(raw_file);
+        if p.is_absolute() {
+            p
+        } else {
+            canonical_root.join(p)
+        }
+    };
+
+    let Ok(canon_file) = fs::canonicalize(&candidate) else {
+        return false;
+    };
+    // UE-02: Never verify files outside the locked project root.
+    if !canon_file.starts_with(canonical_root) || !canon_file.is_file() {
+        return false;
+    }
+
+    let Ok(content) = fs::read_to_string(&canon_file) else {
+        return false;
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+
+    if let Some(ls) = ev.line_start {
+        if ls == 0 || ls > total_lines {
+            return false;
+        }
+    }
+    if let Some(le) = ev.line_end {
+        if le == 0 || le > total_lines {
+            return false;
+        }
+    }
+
+    // Static scanner findings already come from deterministic tools/lockfiles.
+    if is_static {
+        return true;
+    }
+
+    let Some(ref snip) = ev.snippet else {
+        // Without a snippet, valid file (and in-bounds line number if given) passes.
+        return true;
+    };
+    let needle = normalize_ws(snip);
+    if needle.is_empty() {
+        return true;
+    }
+
+    let (start_idx, end_idx) = match ev.line_start {
+        Some(ls) => {
+            let le = ev.line_end.unwrap_or(ls).max(ls);
+            let s = ls.saturating_sub(1 + LINE_TOLERANCE);
+            let e = (le + LINE_TOLERANCE).min(total_lines);
+            (s, e)
+        }
+        None => (0, total_lines),
+    };
+
+    let window = lines[start_idx..end_idx].join("\n");
+    normalize_ws(&window).contains(&needle)
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reporters::model::{FindingCategory, ScenarioType, Severity};
+    use tempfile::tempdir;
+
+    fn make_finding(file: &str, line: Option<usize>, snippet: Option<&str>) -> Finding {
+        Finding {
+            id: "AI-1".to_string(),
+            severity: Severity::P1,
+            source: FindingSource::Ai,
+            category: FindingCategory::Security,
+            file: file.to_string(),
+            line,
+            title: "Test finding".to_string(),
+            description: "desc".to_string(),
+            fix_suggestion: "fix".to_string(),
+            evidence: Some(Evidence {
+                file: file.to_string(),
+                line_start: line,
+                line_end: line,
+                snippet: snippet.map(str::to_string),
+                rule_id: None,
+                verified: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn verifies_real_receipt_and_flags_hallucinations() {
+        let outer = tempdir().unwrap();
+        let outside = outer.path().join("outside.rs");
+        fs::write(&outside, "fn outside_secret() {}\n").unwrap();
+
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/auth.rs"),
+            "pub fn check(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+        )
+        .unwrap();
+
+        let mut findings = vec![
+            make_finding("src/auth.rs", Some(2), Some("!token.is_empty()")),
+            make_finding("src/auth.rs", Some(99), Some("!token.is_empty()")),
+            make_finding("src/auth.rs", Some(2), Some("eval(user_input)")),
+            make_finding("../outside.rs", Some(1), Some("outside_secret")),
+        ];
+        let mut tests = vec![TestCase {
+            title: "Rejects empty token".to_string(),
+            target_file: "src/auth.rs".to_string(),
+            scenario_type: ScenarioType::Negative,
+            steps: vec!["Call check(\"\")".to_string()],
+            expected_result: "Returns false".to_string(),
+            code_snippet: None,
+            evidence: None,
+        }];
+
+        let summary = verify_receipts(&repo, &mut findings, &mut tests);
+        assert!(findings[0].evidence.as_ref().unwrap().verified);
+        assert!(!findings[1].evidence.as_ref().unwrap().verified);
+        assert!(!findings[2].evidence.as_ref().unwrap().verified);
+        assert!(!findings[3].evidence.as_ref().unwrap().verified);
+        assert!(tests[0].evidence.as_ref().unwrap().verified);
+        assert_eq!(summary.verified_count, 2);
+        assert_eq!(summary.unverified_count, 3);
+    }
+}

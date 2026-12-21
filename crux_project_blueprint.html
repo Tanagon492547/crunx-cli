@@ -1,0 +1,1237 @@
+<!DOCTYPE html>
+<html lang="th" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CRUX — Project Blueprint &amp; Roadmap (v0.2)</title>
+  <style>
+    :root {
+      --bg: #09090b;
+      --bg-elev: #111114;
+      --bg-card: #141418;
+      --bg-code: #0c0c0f;
+      --border: #27272a;
+      --border-strong: #3f3f46;
+      --fg: #fafafa;
+      --fg-secondary: #d4d4d8;
+      --fg-muted: #a1a1aa;
+      --accent: #fafafa;
+      --accent-fg: #09090b;
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --rose: #f43f5e;
+      --rose-soft: rgba(244, 63, 94, 0.14);
+      --indigo: #818cf8;
+      --indigo-soft: rgba(129, 140, 248, 0.14);
+      --cyan: #22d3ee;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      --radius: 14px;
+      --radius-sm: 10px;
+      --font-sans: "IBM Plex Sans Thai", "Noto Sans Thai", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --bg-card: #ffffff;
+      --bg-code: #0f172a;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --fg: #0f172a;
+      --fg-secondary: #334155;
+      --fg-muted: #64748b;
+      --accent: #0f172a;
+      --accent-fg: #ffffff;
+      --emerald: #059669;
+      --emerald-soft: rgba(5, 150, 105, 0.12);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --rose: #e11d48;
+      --rose-soft: rgba(225, 29, 72, 0.12);
+      --indigo: #4f46e5;
+      --indigo-soft: rgba(79, 70, 229, 0.12);
+      --cyan: #0891b2;
+      --shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      line-height: 1.7;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--bg) 84%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--fg);
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      font-size: 1rem;
+    }
+    .brand-badge {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: #000;
+      color: #fff;
+      border: 1px solid var(--border-strong);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-weight: 800;
+      font-size: 0.95rem;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      color: var(--fg-muted);
+      text-decoration: none;
+      font-size: 0.86rem;
+      font-weight: 500;
+      padding: 6px 10px;
+      border-radius: 8px;
+      transition: color 0.15s ease, background 0.15s ease;
+    }
+    .nav-links a:hover {
+      color: var(--fg);
+      background: var(--bg-card);
+    }
+    .theme-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--fg);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .theme-btn:hover { border-color: var(--border-strong); }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 36px 20px 80px;
+    }
+
+    .hero {
+      display: grid;
+      grid-template-columns: 1.4fr 0.6fr;
+      gap: 28px;
+      align-items: center;
+      padding: 34px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      box-shadow: var(--shadow);
+      margin-bottom: 30px;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--emerald);
+      background: var(--emerald-soft);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: clamp(2.1rem, 4vw, 3rem);
+      line-height: 1.12;
+      letter-spacing: -0.02em;
+    }
+    .hero-sub {
+      font-size: 1.02rem;
+      color: var(--fg-secondary);
+      margin: 0 0 20px;
+      max-width: 62ch;
+    }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 22px;
+    }
+    .pill {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--fg-secondary);
+    }
+    .hero-meta {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+    }
+    .meta-stat strong {
+      display: block;
+      font-size: 1.02rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .meta-stat span {
+      font-size: 0.8rem;
+      color: var(--fg-muted);
+    }
+    .mascot-frame {
+      background: #000000;
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      padding: 20px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    .mascot-braille {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      line-height: 1.28;
+      color: #fafafa;
+      user-select: none;
+    }
+    .mascot-caption {
+      margin-top: 12px;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: #a1a1aa;
+    }
+
+    .terminal {
+      background: #0c0c0f;
+      color: #e4e4e7;
+      border: 1px solid #27272a;
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: var(--shadow);
+      margin: 18px 0 36px;
+    }
+    .terminal-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      background: #141418;
+      border-bottom: 1px solid #27272a;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: #a1a1aa;
+    }
+    .dots { display: flex; gap: 6px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; }
+    .dot.r { background: #ef4444; }
+    .dot.y { background: #f59e0b; }
+    .dot.g { background: #10b981; }
+    .terminal pre {
+      margin: 0;
+      padding: 18px 20px;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      line-height: 1.45;
+      overflow-x: auto;
+    }
+    .t-mascot { color: #fafafa; }
+    .t-bold { font-weight: 700; }
+    .t-white { color: #ffffff; }
+    .t-muted { color: #a1a1aa; }
+    .t-border { color: #3f3f46; }
+    .t-key { color: #a1a1aa; font-weight: 600; }
+    .t-val { color: #f4f4f5; }
+    .t-emerald { color: #34d399; font-weight: 600; }
+    .t-amber { color: #fbbf24; font-weight: 600; }
+    .t-rose { color: #fb7185; font-weight: 600; }
+    .t-indigo { color: #a5b4fc; font-weight: 600; }
+    .t-cyan { color: #22d3ee; }
+
+    section {
+      margin-bottom: 48px;
+      scroll-margin-top: 76px;
+    }
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .sec-head h2 {
+      margin: 0;
+      font-size: 1.42rem;
+      letter-spacing: -0.01em;
+    }
+    .sec-tag {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--fg-muted);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.04rem;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .card p {
+      margin: 0;
+      color: var(--fg-secondary);
+      font-size: 0.93rem;
+    }
+    .card ul {
+      margin: 10px 0 0;
+      padding-left: 18px;
+      color: var(--fg-secondary);
+      font-size: 0.91rem;
+    }
+    .card li { margin-bottom: 6px; }
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+    .b-emerald { background: var(--emerald-soft); color: var(--emerald); }
+    .b-amber { background: var(--amber-soft); color: var(--amber); }
+    .b-rose { background: var(--rose-soft); color: var(--rose); }
+    .b-indigo { background: var(--indigo-soft); color: var(--indigo); }
+
+    .flow-list { display: grid; gap: 12px; }
+    .flow-step {
+      display: grid;
+      grid-template-columns: 44px 1fr;
+      gap: 16px;
+      align-items: start;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+    .step-num {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: var(--accent-fg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-weight: 800;
+      font-size: 1rem;
+    }
+    .step-title {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 6px;
+      font-size: 1.02rem;
+      font-weight: 700;
+    }
+    .step-desc {
+      margin: 0;
+      color: var(--fg-secondary);
+      font-size: 0.93rem;
+    }
+
+    .phase-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      margin-bottom: 16px;
+    }
+    .phase-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .phase-header h3 { margin: 0; font-size: 1.1rem; }
+    .phase-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 20px;
+      margin: 0;
+      padding-left: 18px;
+      color: var(--fg-secondary);
+      font-size: 0.92rem;
+    }
+
+    .progress-wrap {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 20px;
+      margin-bottom: 16px;
+    }
+    .progress-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.9rem;
+      margin-bottom: 8px;
+      font-variant-numeric: tabular-nums;
+    }
+    .progress-track {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--emerald);
+      transition: width 0.25s ease;
+    }
+    .check-group {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      margin-bottom: 14px;
+    }
+    .check-group h3 { margin: 0 0 12px; font-size: 1rem; }
+    .check-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 8px 6px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .check-item:hover { background: var(--bg-elev); }
+    .check-item input {
+      margin-top: 4px;
+      width: 17px;
+      height: 17px;
+      accent-color: var(--emerald);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .check-item span { font-size: 0.93rem; color: var(--fg-secondary); }
+    .check-item.done span { text-decoration: line-through; color: var(--fg-muted); }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-card);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--bg-elev);
+      color: var(--fg-muted);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.84em;
+      background: color-mix(in srgb, var(--border) 60%, transparent);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--fg-muted);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: var(--accent);
+      font-weight: 700;
+    }
+    .code-box {
+      position: relative;
+      background: #0c0c0f;
+      color: #e4e4e7;
+      border: 1px solid #27272a;
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .code-box-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 9px 14px;
+      background: #141418;
+      border-bottom: 1px solid #27272a;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: #a1a1aa;
+    }
+    .copy-btn {
+      border: 1px solid #3f3f46;
+      background: #18181b;
+      color: #fafafa;
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: #27272a; }
+    .code-box pre {
+      margin: 0;
+      padding: 16px;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      line-height: 1.55;
+      overflow-x: auto;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .callout {
+      border-left: 3px solid var(--amber);
+      background: var(--amber-soft);
+      padding: 14px 16px;
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+      font-size: 0.92rem;
+      color: var(--fg);
+      margin-top: 16px;
+    }
+
+    footer {
+      text-align: center;
+      color: var(--fg-muted);
+      font-size: 0.84rem;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+    }
+
+    @media (max-width: 860px) {
+      .hero { grid-template-columns: 1fr; padding: 24px; }
+      .grid-2, .grid-3, .phase-grid { grid-template-columns: 1fr; }
+      .hero-meta { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-badge">†</span>
+        <span>CRUX</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#goals">เป้าหมาย</a>
+        <a href="#features">ฟีเจอร์</a>
+        <a href="#guardrails">ดัก User Error</a>
+        <a href="#flow">โฟลว์ทำงาน</a>
+        <a href="#roadmap">ขั้นตอนทำ</a>
+        <a href="#finish">เส้นชัย</a>
+        <a href="#reference">CLI &amp; Config</a>
+      </nav>
+      <button class="theme-btn" id="themeToggle" type="button">สลับธีม</button>
+    </div>
+  </header>
+
+  <main class="container" id="top">
+    <!-- HERO -->
+    <section class="hero">
+      <div>
+        <div class="eyebrow">Project Blueprint · v0.2 (Multi-Project &amp; MCP Guardrails)</div>
+        <h1>CRUX</h1>
+        <p class="hero-sub">
+          <strong>Self-Hosted Local AI Gateway &amp; State-Driven DevSecOps Orchestrator</strong> —
+          เครื่องมือสาย Rust แบบโอเพนซอร์สที่เป็นกลางกับทุกโปรเจกต์ ใช้สแกนความปลอดภัย ปั่น Test Case เชิงลึก
+          และจัดคิวงานรีวิวโค้ดด้วยโมเดลฟรีในเครื่อง (หรือสลับเสียบ Cloud Token เองได้)
+          พร้อมระบบแยกหลายโปรเจกต์บน Server และด่านดัก User Error อัตโนมัติฝั่ง MCP
+        </p>
+        <div class="pill-row">
+          <span class="pill">Rust Binary</span>
+          <span class="pill">VRAM 4GB-First</span>
+          <span class="pill">Context 4K–8K</span>
+          <span class="pill">Multi-Project Isolation</span>
+          <span class="pill">MCP 3-Layer Guard</span>
+          <span class="pill">Strict FIFO Queue</span>
+          <span class="pill">Provider-Agnostic</span>
+        </div>
+        <div class="hero-meta">
+          <div class="meta-stat">
+            <strong>4K–8K Baseline</strong>
+            <span>คุมงบ Context พอดีโน้ตบุ๊กเริ่มต้น</span>
+          </div>
+          <div class="meta-stat">
+            <strong>&lt;slug&gt;-&lt;hash8&gt;</strong>
+            <span>แยกรายงานหลายโปรเจกต์ไม่ปนกัน</span>
+          </div>
+          <div class="meta-stat">
+            <strong>Smart MCP Gate</strong>
+            <span>ลื่นเคสปกติ · เบรกถามเฉพาะเคสเสี่ยง</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="mascot-frame">
+        <pre class="mascot-braille">⠀⠀⠀⠀⠀⠀⣀⠠⠄⠀⠀⠂⣠⣆⠀⠀⠠⠄⢀⣀⠀⠀⠀⠀
+⠀⠀⠀⡠⠂⠉⠀⠀⠀⠀⠚⠛⢻⡟⠻⠓⠀⠀⣀⠉⠛⢧⠀⠀
+⠀⠀⠀⠻⡀⠠⠀⠀⡀⠀⠀⠀⢿⠇⠀⠀⠀⠀⠀⣈⠁⡾⠁⠀
+⠀⠀⠀⠀⣷⡚⠛⠻⠆⠤⠀⠀⠀⠀⠀⠀⠀⠿⣿⣶⣾⡀⠀⠀
+⠀⠀⠀⠀⠻⣿⣶⢂⣀⣠⣶⣄⢠⢒⡶⣔⡒⣟⢲⡶⠃⠀⠀⠀
+⠀⠀⠀⠀⠀⣞⡸⡅⢸⣟⠻⠈⠉⠹⠟⣿⡋⢿⣝⡆⠀⠀⠀⠀
+⠀⠀⠀⢀⠝⣿⢧⠑⣮⢻⣇⣤⣤⣄⣼⢋⡕⢡⣜⣯⡁⠀⠀⠀
+⠀⠀⡴⣡⣚⡯⠛⠊⡹⠊⠛⠰⠿⠎⠋⠲⡏⠚⢺⣿⡷⠀⠀⠀
+⠀⠺⠊⠁⡱⠚⠁⡦⠗⢤⠤⠰⠤⠄⢤⠄⠳⡖⠑⠚⣀⠀⠀⠀
+⠀⣀⠔⠋⠀⡠⠎⡗⠶⠀⢀⡀⠀⢀⠀⠰⠖⣌⠳⣀⢈⡑⢤⠀
+⠀⠀⠀⠈⠈⠓⠋⣬⠠⢤⣀⡉⠉⣉⡀⠤⢪⡄⠓⠃⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢠⠃⠀⠀⢸⠁⠀⢸⠀⠀⠀⢱⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢦⣶⣦⣤⣾⡇⠀⣎⠂⠀⡂⠶⡆⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠈⠻⠿⠿⠿⠃⠀⠓⠤⠤⠥⠋⠀⠀⠀⠀⠀⠀</pre>
+        <div class="mascot-caption">Crux Guardian · Braille Unicode Ready</div>
+      </div>
+    </section>
+
+    <!-- LIVE TERMINAL PREVIEW -->
+    <div class="terminal">
+      <div class="terminal-bar">
+        <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+        <span>crux scan src/auth/ --focus security,test</span>
+        <span>Neofetch Summary Preview</span>
+      </div>
+      <pre><span class="t-mascot">⠀⠀⠀⠀⠀⠀⣀⠠⠄⠀⠀⠂⣠⣆⠀⠀⠠⠄⢀⣀⠀⠀⠀⠀</span>   <span class="t-bold t-white">CRUX</span> <span class="t-muted">v0.2.0</span> <span class="t-emerald">● Local DevSecOps Gateway</span>
+<span class="t-mascot">⠀⠀⠀⡠⠂⠉⠀⠀⠀⠀⠚⠛⢻⡟⠻⠓⠀⠀⣀⠉⠛⢧⠀⠀</span>   <span class="t-border">──────────────────────────────────────────</span>
+<span class="t-mascot">⠀⠀⠀⠻⡀⠠⠀⠀⡀⠀⠀⠀⢿⠇⠀⠀⠀⠀⠀⣈⠁⡾⠁⠀</span>   <span class="t-key">Job     </span> <span class="t-val">#a8f31c</span> <span class="t-muted">[intern-athen]</span>
+<span class="t-mascot">⠀⠀⠀⠀⣷⡚⠛⠻⠆⠤⠀⠀⠀⠀⠀⠀⠀⠿⣿⣶⣾⡀⠀⠀</span>   <span class="t-key">Project </span> <span class="t-val">baicert-a1b2c3d4</span> <span class="t-muted">(isolated · 0600)</span>
+<span class="t-mascot">⠀⠀⠀⠀⠻⣿⣶⢂⣀⣠⣶⣄⢠⢒⡶⣔⡒⣟⢲⡶⠃⠀⠀⠀</span>   <span class="t-key">Target  </span> <span class="t-val">src/auth/</span> <span class="t-muted">(6 files · 2 hops · 5,420 tok)</span>
+<span class="t-mascot">⠀⠀⠀⠀⠀⣞⡸⡅⢸⣟⠻⠈⠉⠹⠟⣿⡋⢿⣝⡆⠀⠀⠀⠀</span>   <span class="t-key">Hardware</span> <span class="t-val">RTX 3050 Ti 4GB</span> <span class="t-muted">· Concurrency: 1/1</span>
+<span class="t-mascot">⠀⠀⠀⢀⠝⣿⢧⠑⣮⢻⣇⣤⣤⣄⣼⢋⡕⢡⣜⣯⡁⠀⠀⠀</span>   <span class="t-key">Engine  </span> <span class="t-val">Semgrep + Gitleaks</span> <span class="t-muted">→</span> <span class="t-indigo">mimo-v2.6:9b</span>
+<span class="t-mascot">⠀⠀⡴⣡⣚⡯⠛⠊⡹⠊⠛⠰⠿⠎⠋⠲⡏⠚⢺⣿⡷⠀⠀⠀</span>   <span class="t-key">Findings</span> <span class="t-rose">1 High</span> · <span class="t-amber">2 Medium</span> · <span class="t-emerald">5 Edge Tests</span>
+<span class="t-mascot">⠀⠺⠊⠁⡱⠚⠁⡦⠗⢤⠤⠰⠤⠄⢤⠄⠳⡖⠑⠚⣀⠀⠀⠀</span>   <span class="t-key">Saved   </span> <span class="t-emerald">~18,400 cloud tokens</span> <span class="t-muted">(0 secrets leaked)</span>
+<span class="t-mascot">⠀⣀⠔⠋⠀⡠⠎⡗⠶⠀⢀⡀⠀⢀⠀⠰⠖⣌⠳⣀⢈⡑⢤⠀</span>   <span class="t-key">Report  </span> <span class="t-cyan">~/.crux/reports/baicert-a1b2c3d4/intern-athen/latest.md</span>
+<span class="t-mascot">⠀⠀⠀⠈⠈⠓⠋⣬⠠⢤⣀⡉⠉⣉⡀⠤⢪⡄⠓⠃⠀⠀⠀⠀</span>   <span class="t-muted">TTL     : Auto-cleanup in 7 days (configurable)</span></pre>
+    </div>
+
+    <!-- 1. GOALS -->
+    <section id="goals">
+      <div class="sec-head">
+        <h2>1. เป้าหมายและปัญหาที่ Crux เกิดมาเพื่อแก้</h2>
+        <span class="sec-tag">VISION &amp; PROBLEM STATEMENT</span>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:16px;">
+        <div class="card">
+          <h3><span class="badge b-rose">ปัญหาจริงหน้างาน</span> ทำไมต้องสร้าง Crux?</h3>
+          <ul>
+            <li><strong>Token รายสัปดาห์ละลายไว:</strong> งานที่กินโควตาหนักสุดคือการปั่น Test Case ละเอียด และการให้ AI ตัวแพงกวาดอ่านทั้งโปรเจกต์ใหม่ทุกครั้ง (Cold Start Context)</li>
+            <li><strong>State Bloat &amp; State Drift:</strong> เอกสารสถานะโปรเจกต์ที่โตสะสมกิน Context เองจนล้น แถมบางส่วนอาจล้าหลังกว่าโค้ดจริงและมี IP/Path/ID ปนอยู่</li>
+            <li><strong>ข้อจำกัดฮาร์ดแวร์และหลายโปรเจกต์บน Server:</strong> โน้ตบุ๊ก VRAM 4GB รันโมเดลใหญ่ไม่ไหว และบน Server ที่มีหลายโปรเจกต์เสี่ยงทั้งรายงานชนกัน, อ่านข้ามโปรเจกต์ และ AI เผลอสั่งสแกนผิดโฟลเดอร์</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3><span class="badge b-emerald">เป้าหมายหลัก</span> สิ่งที่ Crux ตั้งใจทำให้สำเร็จ</h3>
+          <ul>
+            <li><strong>ลดการใช้ Cloud Token ให้เหลือเฉพาะงานสำคัญ:</strong> ให้ด่าน 0-Token + โมเดลฟรีในเครื่องรับจบงานคัดกรองและร่าง Test Case แล้วส่งเฉพาะผลสรุปสั้น ๆ ผ่าน MCP ให้ <code>agy</code> / <code>claude</code> CLI ปิดงาน</li>
+            <li><strong>Frugal-First, Scale-Anywhere:</strong> รีดประสิทธิภาพให้รอดจริงบนเครื่องสเปกขั้นต่ำ (VRAM 4GB / Context 4K–8K / 1 คิว) เพื่อให้พอไปรันบนเครื่องแรงจะยิ่งเร็วและรับได้ 2–5 คิวพร้อมกัน</li>
+            <li><strong>Repo-Neutral &amp; Fail-Safe:</strong> เป็นกลางกับทุกภาษา ไม่ผูกติด Ollama แยกโปรเจกต์เด็ดขาด และมีด่านดัก User Error ที่ช่วยให้ทำงานลื่นโดยไม่กวนใจ</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <h3><span class="badge b-indigo">แกนที่ 1</span> Local AI Gateway</h3>
+          <p>เซิร์ฟเวอร์และ Proxy กลางที่เชื่อมได้ทั้ง Ollama, LM Studio, llama.cpp, vLLM และ Cloud API (OpenRouter, Anthropic, Gemini, OpenAI) ผ่าน <code>LlmProvider</code> Trait เดียว</p>
+        </div>
+        <div class="card">
+          <h3><span class="badge b-amber">แกนที่ 2</span> Hybrid DevSecOps</h3>
+          <p>ไม่ปล่อยให้โมเดลเล็กแบกงานคนเดียว ใช้ Static Scanner (0 Token) กวาดจุดพื้นฐานก่อน แล้วให้ AI โฟกัส Business Logic, PDPA, Race Condition และ Edge Cases</p>
+        </div>
+        <div class="card">
+          <h3><span class="badge b-emerald">แกนที่ 3</span> Frugal Orchestration</h3>
+          <p>คุมคิวแบบ Strict FIFO บน SQLite พร้อมจัดขนาด Context ด้วย <code>tree-sitter</code> Dependency Graph และคำนวณจำนวนคิวอัตโนมัติตามสเปกการ์ดจอ/RAM</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. FEATURES -->
+    <section id="features">
+      <div class="sec-head">
+        <h2>2. ฟีเจอร์หลักทั้งหมดของระบบ</h2>
+        <span class="sec-tag">8 CORE CAPABILITIES</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>1. State Distiller, Redactor &amp; Drift Guard <span class="badge b-emerald">0 Token</span></h3>
+          <p>อ่านไฟล์ <code>work-state</code> / <code>CLAUDE.md</code> แบบไม่ใช้ AI ย่อประวัติ Milestone เก่าทิ้งให้เหลือเฉพาะ <strong>Active Brief</strong> (~1,200 tokens), เซ็นเซอร์ IP/Path/fileId/Secrets อัตโนมัติ, เช็ก State Drift เทียบกับ <code>git log</code> และสกัดกฎเหล็กเดิมเป็น <strong>Invariant Memory</strong></p>
+        </div>
+
+        <div class="card">
+          <h3>2. Dependency-Graph Traversal <span class="badge b-emerald">tree-sitter</span></h3>
+          <p>ไล่เส้น <code>import</code> ของแต่ละฟีเจอร์เป็นทอด ๆ เพื่อให้เข้ากับงบ 4K–8K: <strong>Hop 0</strong> ส่งโค้ดเต็ม ส่วน <strong>Hop 1–2</strong> (หรือไฟล์ยาวเกินงบ) สกัดส่งเฉพาะ <strong>Skeleton</strong> (ชื่อฟังก์ชัน, Type, Interface)</p>
+        </div>
+
+        <div class="card">
+          <h3>3. Hybrid Security &amp; Micro-Tasking</h3>
+          <p>รัน Static Scanner ฟรี (Semgrep, Gitleaks) เป็นด่านแรก แล้วหั่นงาน AI เป็นรอบเล็ก ๆ (Micro-Tasks) แยกเลน Security/Auth/PDPA, Edge Test Cases และ Performance เพื่อลด False Positive ของโมเดลเล็ก</p>
+        </div>
+
+        <div class="card">
+          <h3>4. Provider-Agnostic &amp; Smart Model Routing</h3>
+          <p>ไม่ผูกติด Ollama — ใช้ OpenAI-compatible Adapter เป็นฐาน พร้อมแยก Adapter สำหรับ Gemini/Anthropic โดยบังคับอ้างคีย์ผ่าน <code>api_key_env</code> เท่านั้น และสลับโมเดลตามความยากงานได้</p>
+        </div>
+
+        <div class="card">
+          <h3>5. Hardware-Aware Auto-Tuning &amp; Resource Guard</h3>
+          <p><strong>เฟส 1:</strong> สแกน GPU (VRAM/NVML), RAM และ Apple Unified Memory ตอน <code>crux init</code> หัก Safety Headroom คำนวณ <code>max_concurrency</code> (1–5 คิว)<br><strong>เฟส 2:</strong> เติม Pre-Flight Check เช็ก RAM/VRAM จริงหน้างานผ่าน <code>ResourceGuard</code> Trait</p>
+        </div>
+
+        <div class="card">
+          <h3>6. Team Strict FIFO Queue &amp; Identity Resolver</h3>
+          <p>เก็บคิวและ Checkpoint ลง SQLite ทำคิวของนาย B ให้จบทั้งขบวนการก่อนเริ่มนาย A แจ้งบัตรคิว/ETA ระหว่างรอ มี Dedupe + Fairness Guard และดึงชื่อคนแบบ 0 Token: <code>--actor</code> → <code>.lane</code> / regex → <code>git user.name</code> → OS user</p>
+        </div>
+
+        <div class="card">
+          <h3>7. Async MCP Server &amp; 3-Layer Guardrails</h3>
+          <p>เปิด 4 Tools กระชับ (<code>get_project_brief</code>, <code>start_scan</code>, <code>get_scan_status</code>, <code>get_report</code>) แบบ Async ไม่ Timeout ปิดมาสคอตบน <code>stdout</code> อัตโนมัติ พร้อมระบบ Auto Root Lock และ Conditional Confirmation Gate</p>
+        </div>
+
+        <div class="card">
+          <h3>8. Multi-Project Isolated Reporting &amp; TTL</h3>
+          <p>เก็บผลกลางเป็น JSON แล้วเรนเดอร์ <strong><code>.md</code> ไว้นอก repo</strong> แยกตาม <code>&lt;project-slug&gt;-&lt;hash8&gt;/&lt;actor&gt;/</code> สิทธิ์ไฟล์ <code>0700</code>/<code>0600</code> พร้อมลบไฟล์เก่าอัตโนมัติตาม <code>retention_days</code> (รองรับ <code>--ephemeral</code> และ <code>--format html</code> ในเฟส 4)</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. MCP GUARDRAILS & USER ERROR USE CASES -->
+    <section id="guardrails">
+      <div class="sec-head">
+        <h2>3. ด่านดัก User Error &amp; MCP Guardrails (3 ชั้น)</h2>
+        <span class="sec-tag">FAIL-SAFE &amp; SMOOTH UX</span>
+      </div>
+
+      <div class="grid-3" style="margin-bottom:18px;">
+        <div class="card">
+          <h3><span class="badge b-emerald">ชั้นที่ 1</span> Auto Root Lock</h3>
+          <p>ยึดโฟลเดอร์เปิดงานเป็นขอบเขตหลัก งานปกติในโปรเจกต์ที่อยู่ในงบ 4K–8K รันทันทีไม่ต้องถามซ้ำ แต่ถ้าส่ง path หลุดออกนอกโปรเจกต์ <strong>บล็อกทันที</strong></p>
+        </div>
+        <div class="card">
+          <h3><span class="badge b-amber">ชั้นที่ 2</span> Conditional Gate</h3>
+          <p>คืน <code>CONFIRMATION_REQUIRED</code> พร้อมผล <code>--dry-run</code> (0 Token) <strong>เฉพาะเคสเสี่ยง</strong> เช่น เปิดผิดโฟลเดอร์, สแกนใหญ่เกินเกณฑ์ หรือกำลังใช้ Cloud API เสียเงิน</p>
+        </div>
+        <div class="card">
+          <h3><span class="badge b-indigo">ชั้นที่ 3</span> Actionable Guidance</h3>
+          <p>ทุกครั้งที่เบรกจะแนบทางแก้ที่เลือกได้ทันที (เช่น รายชื่อโฟลเดอร์ Git ย่อย, เวลาคิวโดยประมาณ) ให้ AI ถามผู้ใช้จบในประโยคเดียว ไม่เปลืองรอบ Token</p>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>รหัส</th>
+              <th>Use Case (User / AI Error ที่พบบ่อย)</th>
+              <th>วิธีตรวจจับ</th>
+              <th>การรับมือของ CRUX</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>UE-01</code></td>
+              <td>เปิด CLI/MCP ผิดโฟลเดอร์ (เช่น อยู่ระดับ <code>/opt/projects</code> แทนโปรเจกต์จริง)</td>
+              <td>ไม่มี <code>.git</code> หรือมีหลาย repo ซ้อนข้างใน</td>
+              <td><span class="badge b-amber">ถามยืนยัน</span> ส่งลิสต์โฟลเดอร์ Git ย่อยให้เลือกทันที</td>
+            </tr>
+            <tr>
+              <td><code>UE-02</code></td>
+              <td>AI ส่ง path ข้ามไปสแกนหรืออ่านรายงานของโปรเจกต์อื่นบน Shared Server</td>
+              <td>Path ออกนอก <code>root</code> หรือ <code>project_id</code> ไม่ตรงกัน</td>
+              <td><span class="badge b-rose">บล็อกทันที</span> คืน <code>ACCESS_DENIED</code> กันข้อมูลรั่ว</td>
+            </tr>
+            <tr>
+              <td><code>UE-03</code></td>
+              <td>เผลอสั่งสแกนทั้ง repo 200+ ไฟล์จนแช่คิวการ์ดจอทีมเป็นชั่วโมง</td>
+              <td>Chunks เกิน <code>confirm_chunks_threshold</code></td>
+              <td><span class="badge b-amber">ถามยืนยัน</span> โชว์ <code>--dry-run</code> + แนะนำใช้ <code>--diff</code></td>
+            </tr>
+            <tr>
+              <td><code>UE-04</code></td>
+              <td>เผลอผลาญ Cloud API Token เสียเงินโดยนึกว่ารัน Local ฟรี</td>
+              <td>Routing ชี้ไป Provider ที่ใช้ <code>api_key_env</code></td>
+              <td><span class="badge b-amber">เตือนก่อนรัน</span> แจ้งชื่อโมเดลและประมาณการ Token</td>
+            </tr>
+            <tr>
+              <td><code>UE-05</code></td>
+              <td>ลืมอัปเดต <code>work-state</code> จนไฟล์เก่ากว่าโค้ดจริง (State Drift)</td>
+              <td>ไฟล์ state เก่ากว่า <code>git log</code> เกินกำหนด</td>
+              <td><span class="badge b-indigo">เสนอทางเลือก</span> ถามว่าจะพ่วง <code>git diff</code> ล่าสุดไหม</td>
+            </tr>
+            <tr>
+              <td><code>UE-06</code></td>
+              <td>เผลอตั้ง <code>reports_dir</code> เข้ามาใน Git repo โดยไม่ใส่ <code>.gitignore</code></td>
+              <td>ปลายทางอยู่ใน Git working tree ที่ไม่ถูก ignore</td>
+              <td><span class="badge b-rose">ปฏิเสธการเขียน</span> กันเผลอ push ผังช่องโหว่ขึ้น Git</td>
+            </tr>
+            <tr>
+              <td><code>UE-07</code></td>
+              <td>กดสั่งสแกนซ้ำรัว ๆ หรือส่งงานชนกับเพื่อนร่วมทีม</td>
+              <td>เจอคิวซ้ำของคนเดิม หรือ Worker ติดคิวคนอื่น</td>
+              <td><span class="badge b-emerald">Dedupe / บัตรคิว</span> คืน <code>job_id</code> เดิม หรือออกบัตรคิว + ETA</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. FLOW -->
+    <section id="flow">
+      <div class="sec-head">
+        <h2>4. โฟลว์การทำงานตั้งแต่รับโค้ดจนได้ไฟล์สรุป .md</h2>
+        <span class="sec-tag">END-TO-END EXECUTION PIPELINE</span>
+      </div>
+
+      <div class="flow-list">
+        <div class="flow-step">
+          <div class="step-num">1</div>
+          <div>
+            <div class="step-title">รับคำสั่ง ตรวจ Guardrails และระบุตัวตน <span class="badge b-emerald">0 Token · ทำทันที</span></div>
+            <p class="step-desc">รับงานจาก CLI/MCP → คำนวณ <code>project_id</code> (<code>&lt;slug&gt;-&lt;hash8&gt;</code>) + รัน Identity Resolver → ตรวจด่าน Guardrails (UE-01 ถึง UE-06) หากปกติให้สร้าง <code>job_id</code> ทันที</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-num">2</div>
+          <div>
+            <div class="step-title">ออกบัตรคิว FIFO และแจ้งเวลารอ <span class="badge b-indigo">SQLite Queue</span></div>
+            <p class="step-desc">เช็ก Dedupe งานซ้ำ → หย่อนลงคิว FIFO หาก Worker ติดงานของนาย B อยู่ ระบบจะตอบกลับนาย A ทันทีพร้อมลำดับคิว ชื่อผู้ส่งงาน ขั้นตอนปัจจุบัน และ ETA เพื่อให้นาย A ไปทำงานอื่นรอได้</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-num">3</div>
+          <div>
+            <div class="step-title">สกัดบริบท 4K–8K และสแกนด่านแรก <span class="badge b-emerald">0 Token · เมื่อถึงคิว</span></div>
+            <p class="step-desc">รัน State Distiller ย่อ <code>work-state</code> + เซ็นเซอร์ความลับ → ใช้ <code>tree-sitter</code> ไล่ Dependency Graph (Hop 0 เต็ม, Hop 1–2 Skeleton) → รัน Static Scanner (Semgrep/Gitleaks)</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-num">4</div>
+          <div>
+            <div class="step-title">รัน Micro-Tasks เข้า AI ทีละชิ้น + Checkpoint <span class="badge b-amber">ResourceGuard Lock</span></div>
+            <p class="step-desc">เรียก <code>ResourceGuard</code> ยืนยันสิทธิ์ → ส่งงานย่อยทีละเลนเข้า <code>LlmProvider</code> ตาม Routing → บันทึก Checkpoint ลง SQLite หลังจบทุกชิ้น เผื่อเครื่องหลับหรือรีสตาร์ตจะได้ทำต่อได้</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-num">5</div>
+          <div>
+            <div class="step-title">รวมผล JSON กลางและเขียน .md แบบแยกโปรเจกต์ <span class="badge b-emerald">0700/0600 · TTL</span></div>
+            <p class="step-desc">รวมผล Static Scan + AI เรียง P0–P3 ลง JSON กลาง แล้วเรนเดอร์เป็น <code>.md</code> ลง <code>~/.crux/reports/&lt;slug&gt;-&lt;hash8&gt;/&lt;actor&gt;/</code> พร้อมตั้งสิทธิ์ <code>0600</code> และอัปเดต <code>latest.md</code> เฉพาะโปรเจกต์นั้น</p>
+          </div>
+        </div>
+
+        <div class="flow-step">
+          <div class="step-num">6</div>
+          <div>
+            <div class="step-title">ปิดงาน แสดงมาสคอต Crux และเรียกคิวถัดไป <span class="badge b-indigo">Release &amp; Next</span></div>
+            <p class="step-desc">เปลี่ยนสถานะเป็น <code>DONE</code> แสดงสรุปผลพร้อมมาสคอตสไตล์ Neofetch (ปิดอัตโนมัติในโหมด MCP) คืนล็อก Worker และดึงงานของนาย A ที่หัวคิวขึ้นมาทำทันที</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. ROADMAP -->
+    <section id="roadmap">
+      <div class="sec-head">
+        <h2>5. ขั้นตอนการพัฒนา (4-Phase Roadmap)</h2>
+        <span class="sec-tag">BUILD IN STAGES</span>
+      </div>
+
+      <div class="phase-card">
+        <div class="phase-header">
+          <h3>Phase 1 — Core Engine &amp; Standalone MVP</h3>
+          <span class="badge b-emerald">โฟกัสแรก · รันได้จริงบนโน้ตบุ๊ก</span>
+        </div>
+        <ul class="phase-grid">
+          <li>ขึ้นโครง Rust Crate (`clap`, `tokio`, `reqwest`, `serde`, `toml`)</li>
+          <li>สร้าง `crux init` สแกน GPU/RAM + 2-Layer Config + `ResourceGuard` Trait</li>
+          <li>ทำ Identity Resolver, `project_id` (`&lt;slug&gt;-&lt;hash8&gt;`) และ State Distiller/Redactor</li>
+          <li>ทำ `tree-sitter` Dependency Graph (Hop 0–2) + `crux scan --dry-run`</li>
+          <li>สร้าง `LlmProvider` (OpenAI-compat) + Isolated `.md` Reporter (`0700`/`0600`) + มาสคอต</li>
+        </ul>
+      </div>
+
+      <div class="phase-card">
+        <div class="phase-header">
+          <h3>Phase 2 — Hybrid Static Scanner, Strict FIFO Queue &amp; Checkpoint</h3>
+          <span class="badge b-amber">ทำให้แม่นและทนมือ</span>
+        </div>
+        <ul class="phase-grid">
+          <li>SQLite Strict FIFO Queue (แยกตาม `project_id` + `actor`) + Checkpoint + Dedupe</li>
+          <li>Static Scanners Wrapper (`semgrep`, `gitleaks`) + คำสั่ง `crux doctor`</li>
+          <li>Micro-Tasking Orchestrator + Invariant Memory + TTL Cleanup (`retention_days`)</li>
+          <li>Fairness Guard (`max_chunks_per_job`, `job_timeout`) + `status`/`queue`/`cancel`</li>
+        </ul>
+      </div>
+
+      <div class="phase-card">
+        <div class="phase-header">
+          <h3>Phase 3 — Async MCP Server with Guardrails &amp; Team Mode</h3>
+          <span class="badge b-indigo">เชื่อม agy / claude CLI &amp; แชร์ทีม</span>
+        </div>
+        <ul class="phase-grid">
+          <li>สร้าง `crux mcp` (`stdio`) + ด่านดัก 3 ชั้นครอบคลุม `UE-01` ถึง `UE-07`</li>
+          <li>สร้าง `crux serve` โหมด Daemon (Auth, Rate Limit, Zero-Retention, `--ephemeral`)</li>
+          <li>เพิ่ม Adapter สำหรับ <strong>Anthropic</strong> และ <strong>Gemini</strong> + Smart Model Routing</li>
+          <li>CLI สลับโหมดอัตโนมัติ (Standalone ⇄ Remote Client เมื่อตั้ง `server_url`)</li>
+        </ul>
+      </div>
+
+      <div class="phase-card">
+        <div class="phase-header">
+          <h3>Phase 4 — Dynamic Pre-Flight Guard, HTML Reporter &amp; GitHub Release</h3>
+          <span class="badge b-rose">พร้อมปล่อยโอเพนซอร์ส</span>
+        </div>
+        <ul class="phase-grid">
+          <li>เติม Real-Time Pre-Flight Check ใน `ResourceGuard` เช็ก RAM/VRAM หน้างาน</li>
+          <li>รองรับ Multi-Worker (2–5 คิว) + เช็กความสอดคล้อง `OLLAMA_NUM_PARALLEL`</li>
+          <li>เพิ่ม `HtmlReporter` (`--format html`, 0 Token) จาก JSON กลาง</li>
+          <li>README, ตัวอย่าง Config, GitHub Actions Build Binary ข้าม OS และ Benchmark</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- 6. FINISH LINE / EXIT CRITERIA -->
+    <section id="finish">
+      <div class="sec-head">
+        <h2>6. เส้นชัยของเราต้องทำอะไรได้บ้าง (Exit Criteria)</h2>
+        <span class="sec-tag">INTERACTIVE CHECKLIST · บันทึกในเบราว์เซอร์อัตโนมัติ</span>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-top">
+          <strong>ความคืบหน้าสู่เส้นชัยทั้งหมด</strong>
+          <span id="progressText">0 / 17 ข้อ (0%)</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+      </div>
+
+      <div class="check-group">
+        <h3>🎯 เส้นชัยระดับที่ 1: MVP ใช้งานได้จริงกับโปรเจกต์ปัจจุบัน</h3>
+        <label class="check-item"><input type="checkbox" data-id="c1" /><span>รัน <code>crux init</code> แล้วสแกนสเปกการ์ดจอ/RAM ได้จริง พร้อมแนะนำ <code>max_concurrency = 1</code> บนโน้ตบุ๊ก VRAM 4GB</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c2" /><span>รัน <code>crux scan --dry-run</code> (0 Token) แสดงไฟล์ Hop 0–2, ย่อ <code>work-state</code>, เซ็นเซอร์ IP/Path/ID และคุม Token อยู่ในงบ 4K–8K</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c3" /><span>รันสแกนจริงด้วย Ollama Local จบไม่ค้าง ไม่ OOM และเขียน <code>.md</code> แยกโฟลเดอร์ <code>&lt;slug&gt;-&lt;hash8&gt;/&lt;actor&gt;/</code> สิทธิ์ <code>0600</code> นอก repo</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c4" /><span>รวมผล Static Scanner (Semgrep/Gitleaks) เข้ากับผล AI ได้จริง ลด False Positive และร่าง Edge Test Cases ได้</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c5" /><span>ตอนรัน CLI จบแสดงมาสคอต Crux + สรุปผลแบบ Neofetch สวยคม (และปิดเงียบเมื่อใส่ <code>--quiet</code>)</span></label>
+      </div>
+
+      <div class="check-group">
+        <h3>🤝 เส้นชัยระดับที่ 2: รองรับหลายโปรเจกต์, MCP Guardrails และคิวทีม</h3>
+        <label class="check-item"><input type="checkbox" data-id="c6" /><span>ทดสอบส่งงานชนกัน 2 คน (นาย B มาก่อนนาย A): นาย B ทำจบก่อน นาย A ได้บัตรคิวเห็นลำดับรอ + ชื่อคน + ETA ชัดเจน</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c7" /><span>ดึงชื่อคนในคิวได้ครบทั้งโปรเจกต์ที่มีกฎ <code>lane</code> และโปรเจกต์ทั่วไป (<code>git user.name</code> / OS user) รวมถึงซ่อนชื่อได้</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c8" /><span>ปิดโปรแกรมกลางทางแล้วเปิดใหม่ คิวใน SQLite และ Checkpoint ไม่หาย สามารถรันต่อจนจบได้</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c9" /><span>เชื่อมต่อ <code>crux mcp</code> เข้ากับ <code>agy</code> / <code>claude</code> CLI ได้จริง แบบ Async ไม่ Timeout และ <code>stdout</code> สะอาดไม่มีมาสคอตปน</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c10" /><span>ทดสอบ MCP Guardrails ผ่านครบ: เปิดผิดโฟลเดอร์ถามยืนยัน (UE-01), อ่านข้ามโปรเจกต์บล็อกทันที (UE-02), สแกนใหญ่เกินเกณฑ์เตือนก่อน (UE-03)</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c11" /><span>ทดสอบหลายโปรเจกต์ชื่อโฟลเดอร์ซ้ำกันบน Server เดียว: <code>latest.md</code> และ <code>crux queue</code> แยกตาม <code>project_id</code> ไม่ปนกัน</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c12" /><span>รัน <code>crux serve</code> รับงานผ่าน SSH Tunnel / Tailscale ได้ปลอดภัย มี Auth, Zero-Retention Log และ TTL ลบไฟล์เก่าอัตโนมัติ</span></label>
+      </div>
+
+      <div class="check-group">
+        <h3>🚀 เส้นชัยระดับที่ 3: พร้อมปล่อย Open-Source บน GitHub</h3>
+        <label class="check-item"><input type="checkbox" data-id="c13" /><span>สลับ Provider ได้อิสระผ่าน Config โดยไม่ต้องแก้โค้ด (Ollama/LM Studio และ Cloud API Key ผ่าน env)</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c14" /><span>ขยายจำนวนคิวพร้อมกัน (2–5 คิว) ได้จริงบนเครื่องสเปกสูง พร้อม Pre-Flight Check กันเครื่องค้าง</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c15" /><span>รองรับการส่งออก <code>--format html</code> (0 Token) จาก JSON กลางได้เพิ่มจากค่าเริ่มต้น <code>.md</code></span></label>
+        <label class="check-item"><input type="checkbox" data-id="c16" /><span>คอมไพล์เป็นไฟล์ Binary เดียวจบ แจกจ่ายได้ครบ Windows / Linux / macOS ไม่มี Secret หรือ Path ส่วนตัวหลุดใน Repo</span></label>
+        <label class="check-item"><input type="checkbox" data-id="c17" /><span>มีเอกสาร README, Quickstart และตัวเลขเปรียบเทียบปริมาณ Cloud Token ที่ประหยัดได้จริงจากเคสทดสอบ</span></label>
+      </div>
+    </section>
+
+    <!-- 7. TECHNICAL REFERENCE -->
+    <section id="reference">
+      <div class="sec-head">
+        <h2>7. ตัวอย่างไฟล์ Config และโครงสร้างโฟลเดอร์ Rust</h2>
+        <span class="sec-tag">TECHNICAL REFERENCE</span>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="cfg-machine" type="button">~/.crux/config.toml</button>
+        <button class="tab-btn" data-tab="cfg-project" type="button">.crux.toml (ในโปรเจกต์)</button>
+        <button class="tab-btn" data-tab="rust-tree" type="button">โครงสร้าง Rust Crate</button>
+      </div>
+
+      <div class="tab-panel active" id="cfg-machine">
+        <div class="code-box">
+          <div class="code-box-head">
+            <span>~/.crux/config.toml — ตั้งค่าฝั่งเครื่องส่วนตัว (ห้าม commit)</span>
+            <button class="copy-btn" data-copy="code-machine" type="button">Copy</button>
+          </div>
+          <pre id="code-machine">[hardware]
+max_concurrency = "auto"      # "auto" = สแกน GPU/RAM ตอนเริ่ม หรือระบุเลขเอง (1, 2, 5)
+vram_headroom_mb = 768        # กันพื้นที่ให้หน้าจอ/OS กันเครื่องค้าง
+ram_headroom_percent = 20
+
+[queue]
+db_path = "~/.crux/queue.db"
+reports_dir = "~/.crux/reports"   # แยกย่อยเป็น &lt;slug&gt;-&lt;hash8&gt;/&lt;actor&gt;/ (chmod 0700/0600)
+retention_days = 7                # ลบรายงานเก่าอัตโนมัติ
+max_chunks_per_job = 15           # Fairness Guard กันแช่คิวนาน
+job_timeout_sec = 900
+show_actor_names = true
+
+[budget]
+default_context_tokens = 6144     # ฐาน 4K-8K สำหรับโน้ตบุ๊กเริ่มต้น
+max_output_tokens = 1536
+
+[mcp]
+confirm_on_cloud_provider = true  # เตือนก่อนถ้างานจะถูกส่งไป Cloud API เสียเงิน
+confirm_chunks_threshold = 8      # เตือนก่อนถ้าสแกนใหญ่เกิน 8 ชิ้น
+stale_state_days = 7              # เตือนถ้า work-state เก่ากว่า git log เกิน 7 วัน
+
+[providers.local_main]
+type = "openai-compatible"        # รองรับ Ollama, LM Studio, llama.cpp, vLLM
+base_url = "http://127.0.0.1:11434/v1"
+model = "mimo-v2.6:9b"
+
+[providers.cloud_pro]
+type = "anthropic"                # หรือ "gemini" / "openai-compatible"
+api_key_env = "ANTHROPIC_API_KEY" # ห้ามใส่ Key ดิบในไฟล์ config
+model = "claude-fable-5-2"
+
+[routing]
+summarize = "local_main"
+scan = "local_main"
+deep_audit = "local_main"</pre>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="cfg-project">
+        <div class="code-box">
+          <div class="code-box-head">
+            <span>.crux.toml — กฎของโปรเจกต์ (ปลอดภัย commit แชร์ทีมได้)</span>
+            <button class="copy-btn" data-copy="code-project" type="button">Copy</button>
+          </div>
+          <pre id="code-project">[project]
+name = "my-project"
+state_files = ["docs-state-work/PROJECT-STATE.md", "CLAUDE.md"]
+state_budget_tokens = 1200
+
+[identity]
+lane_file = ".lane"
+rule_regex = "lane\\s+([a-zA-Z0-9_-]+)"
+
+[graph]
+max_hops = 2
+ignore = ["node_modules/**", "dist/**", "target/**", "**/*.spec.ts"]
+
+[scanners]
+enabled = ["semgrep", "gitleaks"]
+redact_patterns = ["192\\.168\\.\\d+\\.\\d+", "fileId:\\s*`[^`]+`"]</pre>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="rust-tree">
+        <div class="code-box">
+          <div class="code-box-head">
+            <span>crux/ — โครงสร้างโมดูลแยก Core Engine ชัดเจน</span>
+            <button class="copy-btn" data-copy="code-tree" type="button">Copy</button>
+          </div>
+          <pre id="code-tree">crux/
+├── Cargo.toml
+├── assets/
+│   ├── logo-dark.png             # มาสคอตต้นฉบับสำหรับ Sixel/PNG terminal
+│   └── mascot.braille.txt        # ลายเส้นเบรลล์ฝังใน Binary (ทำงานได้ทุก SSH)
+└── src/
+    ├── main.rs                   # Entrypoint (CLI / Serve / MCP)
+    ├── cli/                      # clap commands, queue ticket &amp; Neofetch UI
+    ├── config/                   # 2-layer TOML loader + env key resolver
+    ├── hardware/                 # GPU/RAM scanner + ResourceGuard trait
+    ├── identity/                 # 0-Token actor/lane resolver + project_id hasher
+    ├── core/
+    │   ├── distiller.rs          # State distiller, redactor &amp; drift check
+    │   ├── graph.rs              # tree-sitter dependency traversal (Hop 0-2)
+    │   └── orchestrator.rs       # Micro-tasking pipeline &amp; invariant memory
+    ├── scanners/                 # Static scanner wrappers (Semgrep, Gitleaks)
+    ├── providers/                # LlmProvider trait (OpenAI-compat, Gemini, Anthropic)
+    ├── queue/                    # SQLite strict FIFO queue (project_id scoped)
+    ├── reporters/                # JSON core + Reporter trait (.md default, .html later)
+    ├── server/                   # Daemon HTTP API + auth + --ephemeral
+    └── mcp/                      # Async MCP server + 3-Layer Guardrails</pre>
+        </div>
+      </div>
+
+      <div class="callout">
+        <strong>กฎความปลอดภัยตั้งต้นของ Crux:</strong> รายงานช่องโหว่แยกโฟลเดอร์ตาม <code>&lt;project-slug&gt;-&lt;hash8&gt;/&lt;actor&gt;/</code> นอก Git repo เสมอ (<code>0700</code>/<code>0600</code> + TTL), ห้ามเก็บ API Key ดิบใน Config, ปิดมาสคอตบน <code>stdout</code> อัตโนมัติในโหมด MCP และมีด่าน 3 ชั้นดัก User Error ครบทั้ง 7 เคสหลัก
+      </div>
+    </section>
+
+    <footer>
+      CRUX Project Blueprint v0.2 · Multi-Project Isolation &amp; MCP Guardrails Ready
+    </footer>
+  </main>
+
+  <script>
+    const root = document.documentElement;
+    const themeBtn = document.getElementById('themeToggle');
+    const savedTheme = localStorage.getItem('crux_blueprint_theme');
+    if (savedTheme) root.setAttribute('data-theme', savedTheme);
+    themeBtn.addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('crux_blueprint_theme', next);
+    });
+
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById(target).classList.add('active');
+      });
+    });
+
+    document.querySelectorAll('.copy-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const el = document.getElementById(btn.dataset.copy);
+        if (!el) return;
+        try {
+          await navigator.clipboard.writeText(el.textContent);
+          const old = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(() => btn.textContent = old, 1400);
+        } catch {
+          btn.textContent = 'Copy manually';
+        }
+      });
+    });
+
+    const STORAGE_KEY = 'crux_blueprint_checks_v2';
+    const checks = Array.from(document.querySelectorAll('.check-item input[type="checkbox"]'));
+    const progressText = document.getElementById('progressText');
+    const progressFill = document.getElementById('progressFill');
+
+    function loadChecks() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+        checks.forEach(cb => {
+          if (saved[cb.dataset.id]) cb.checked = true;
+        });
+      } catch {}
+      updateProgress();
+    }
+
+    function updateProgress() {
+      const state = {};
+      let done = 0;
+      checks.forEach(cb => {
+        const label = cb.closest('.check-item');
+        if (cb.checked) {
+          done++;
+          label.classList.add('done');
+          state[cb.dataset.id] = true;
+        } else {
+          label.classList.remove('done');
+        }
+      });
+      const pct = Math.round((done / checks.length) * 100);
+      progressText.textContent = `${done} / ${checks.length} ข้อ (${pct}%)`;
+      progressFill.style.width = `${pct}%`;
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    }
+
+    checks.forEach(cb => cb.addEventListener('change', updateProgress));
+    loadChecks();
+  </script>
+</body>
+</html>

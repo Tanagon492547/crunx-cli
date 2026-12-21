@@ -1,0 +1,202 @@
+use tempfile::tempdir;
+
+use crate::config::machine::QueueConfig;
+use crate::hardware::BasicConcurrencyGuard;
+use crate::queue::model::{JobStatus, NewJobRequest};
+use crate::queue::QueueManager;
+
+fn req(project_id: &str, actor: &str, target: &str, chunks: usize) -> NewJobRequest {
+    NewJobRequest {
+        project_id: project_id.to_string(),
+        actor: actor.to_string(),
+        project_name: project_id.to_string(),
+        target: target.to_string(),
+        total_chunks: chunks,
+    }
+}
+
+#[test]
+fn enforces_strict_fifo_tickets_and_actor_privacy() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("queue.db");
+    let mut cfg = QueueConfig::default();
+    cfg.show_actor_names = true;
+
+    let qm = QueueManager::open(&db, cfg.clone()).unwrap();
+    let b = qm.enqueue(&req("proj-a", "bob", "src/auth.rs", 2)).unwrap();
+    let a = qm.enqueue(&req("proj-a", "alice", "src/pay.rs", 3)).unwrap();
+
+    assert_eq!(b.ticket().position, 1);
+    assert!(b.ticket().ahead_actors.is_empty());
+    assert_eq!(a.ticket().position, 2);
+    assert_eq!(a.ticket().ahead_actors, vec!["bob"]);
+    assert!(a.ticket().estimated_wait_sec > 0);
+
+    // Concurrency = 1: bob dequeues first; second dequeue waits until bob finishes.
+    let guard = BasicConcurrencyGuard::new(1);
+    let first = qm.dequeue_next(&guard).unwrap().expect("bob should run first");
+    assert_eq!(first.actor, "bob");
+    assert!(qm.dequeue_next(&guard).unwrap().is_none());
+
+    qm.mark_completed(&first.id, Some("/tmp/rep.md")).unwrap();
+    let second = qm.dequeue_next(&guard).unwrap().expect("alice should run next");
+    assert_eq!(second.actor, "alice");
+
+    // Privacy toggle hides teammate names
+    cfg.show_actor_names = false;
+    let qm_private = QueueManager::open(&db, cfg).unwrap();
+    let c = qm_private.enqueue(&req("proj-a", "carol", "src/x.rs", 1)).unwrap();
+    assert_eq!(c.ticket().ahead_actors, vec!["teammate"]);
+}
+
+#[test]
+fn deduplicates_identical_active_job_ue07() {
+    let dir = tempdir().unwrap();
+    let qm = QueueManager::open(&dir.path().join("queue.db"), QueueConfig::default()).unwrap();
+
+    let first = qm.enqueue(&req("proj-a", "athen", "src/lib.rs", 2)).unwrap();
+    let second = qm.enqueue(&req("proj-a", "athen", "src/lib.rs", 2)).unwrap();
+
+    assert!(!first.is_deduplicated());
+    assert!(second.is_deduplicated());
+    assert_eq!(first.ticket().job_id, second.ticket().job_id);
+}
+
+#[test]
+fn persists_checkpoints_across_restarts_and_scopes_projects() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("queue.db");
+
+    let job_a_id = {
+        let qm = QueueManager::open(&db, QueueConfig::default()).unwrap();
+        let a = qm.enqueue(&req("proj-a", "athen", "src/a.rs", 3)).unwrap();
+        let _b = qm.enqueue(&req("proj-b", "athen", "src/b.rs", 1)).unwrap();
+        qm.save_checkpoint(&a.ticket().job_id, 0, r#"{"chunk":0}"#, "chunk 1/3")
+            .unwrap();
+        qm.save_checkpoint(&a.ticket().job_id, 1, r#"{"chunk":1}"#, "chunk 2/3")
+            .unwrap();
+        a.ticket().job_id.clone()
+    };
+
+    // Simulate process restart by reopening SQLite DB from disk.
+    let qm = QueueManager::open(&db, QueueConfig::default()).unwrap();
+    let job = qm.get_job(&job_a_id).unwrap().unwrap();
+    assert_eq!(job.completed_chunks, 2);
+
+    let cps = qm.load_checkpoints(&job_a_id).unwrap();
+    assert_eq!(cps.len(), 2);
+    assert_eq!(cps[0].chunk_index, 0);
+    assert_eq!(cps[1].chunk_index, 1);
+
+    // Project scoping isolates proj-a from proj-b; None (--all) returns both.
+    assert_eq!(qm.list_queue(Some("proj-a"), false).unwrap().len(), 1);
+    assert_eq!(qm.list_queue(None, false).unwrap().len(), 2);
+}
+
+#[test]
+fn enforces_fairness_guard_and_cancellation() {
+    let dir = tempdir().unwrap();
+    let mut cfg = QueueConfig::default();
+    cfg.max_chunks_per_job = 4;
+    let qm = QueueManager::open(&dir.path().join("queue.db"), cfg).unwrap();
+
+    let err = qm
+        .enqueue(&req("proj-a", "athen", ".", 10))
+        .expect_err("must reject chunks above max_chunks_per_job");
+    assert!(err.to_string().contains("UE-03"));
+
+    let ok = qm.enqueue(&req("proj-a", "athen", "src/a.rs", 2)).unwrap();
+    // Cancelling with wrong project scope fails; matching project scope succeeds.
+    assert!(!qm.cancel_job(&ok.ticket().job_id, Some("proj-other")).unwrap());
+    assert!(qm.cancel_job(&ok.ticket().job_id, Some("proj-a")).unwrap());
+    assert_eq!(
+        qm.get_job(&ok.ticket().job_id).unwrap().unwrap().status,
+        JobStatus::Cancelled
+    );
+}
+
+#[test]
+fn migrates_legacy_jobs_table_and_aggregates_token_ledger() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+
+    // Simulate pre-Token-Ledger schema with an existing row.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, actor TEXT NOT NULL,
+                project_name TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL,
+                current_step TEXT NOT NULL, total_chunks INTEGER NOT NULL,
+                completed_chunks INTEGER NOT NULL DEFAULT 0, report_path TEXT,
+                created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER
+            );
+            INSERT INTO jobs (id, project_id, actor, project_name, target, status, current_step, total_chunks, created_at)
+            VALUES ('legacy01', 'proj-a', 'bob', 'proj-a', 'src/old.rs', 'completed', 'done', 1, 1700000000000);",
+        )
+        .unwrap();
+    }
+
+    let qm = QueueManager::open(&db, QueueConfig::default()).unwrap();
+    assert!(qm.get_job("legacy01").unwrap().is_some());
+
+    let j1 = qm.enqueue(&req("proj-a", "alice", "src/a.rs", 1)).unwrap();
+    let j2 = qm.enqueue(&req("proj-a", "bob", "src/b.rs", 1)).unwrap();
+    let j3 = qm.enqueue(&req("proj-b", "carol", "src/c.rs", 1)).unwrap();
+
+    qm.record_token_usage(
+        &j1.ticket().job_id,
+        &crate::reporters::model::TokenStats {
+            raw_context_tokens: 4000,
+            prompt_tokens: 1500,
+            completion_tokens: 300,
+            distill_saved_tokens: 2500,
+            provider_mode: "local".to_string(),
+            estimated_cloud_tokens_saved: 4300,
+        },
+    )
+    .unwrap();
+    qm.mark_completed(&j1.ticket().job_id, None).unwrap();
+
+    qm.record_token_usage(
+        &j2.ticket().job_id,
+        &crate::reporters::model::TokenStats {
+            raw_context_tokens: 2000,
+            prompt_tokens: 1000,
+            completion_tokens: 200,
+            distill_saved_tokens: 1000,
+            provider_mode: "local".to_string(),
+            estimated_cloud_tokens_saved: 2200,
+        },
+    )
+    .unwrap();
+    qm.mark_completed(&j2.ticket().job_id, None).unwrap();
+
+    qm.record_token_usage(
+        &j3.ticket().job_id,
+        &crate::reporters::model::TokenStats {
+            raw_context_tokens: 6000,
+            prompt_tokens: 2000,
+            completion_tokens: 500,
+            distill_saved_tokens: 4000,
+            provider_mode: "local".to_string(),
+            estimated_cloud_tokens_saved: 6500,
+        },
+    )
+    .unwrap();
+    qm.mark_completed(&j3.ticket().job_id, None).unwrap();
+
+    let alice_stats = qm.get_actor_stats(Some("proj-a"), "alice", None).unwrap();
+    assert_eq!(alice_stats.jobs_count, 1);
+    assert_eq!(alice_stats.distill_saved_tokens, 2500);
+    assert_eq!(alice_stats.estimated_cloud_tokens_saved, 4300);
+
+    let board_a = qm.get_leaderboard(Some("proj-a"), None).unwrap();
+    assert_eq!(board_a.len(), 2);
+    assert_eq!(board_a[0].actor, "alice");
+    assert_eq!(board_a[1].actor, "bob");
+
+    let board_all = qm.get_leaderboard(None, None).unwrap();
+    assert_eq!(board_all.len(), 3);
+    assert_eq!(board_all[0].actor, "carol");
+}

@@ -1,0 +1,19 @@
+pub mod distiller;
+pub mod drift;
+pub mod graph;
+pub mod imports;
+pub mod invariants;
+pub mod orchestrator;
+pub mod redactor;
+pub mod skeleton;
+pub mod verifier;
+
+/// Fast 0-token heuristic (~4 characters per token, UTF-8 safe).
+pub fn estimate_tokens(text: &str) -> usize {
+    let chars = text.chars().count();
+    if chars == 0 {
+        0
+    } else {
+        chars.div_ceil(4)
+    }
+}

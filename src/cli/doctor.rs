@@ -1,0 +1,270 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use owo_colors::OwoColorize;
+use reqwest::Client;
+
+use crate::config::load_effective_for_root;
+use crate::config::machine::{ProviderConfig, ProviderType};
+use crate::hardware::scanner::scan_hardware_default;
+use crate::identity::{compute_project_id, resolve_actor};
+use crate::queue::QueueManager;
+use crate::reporters::fs_guard::{ensure_safe_reports_dir, find_stray_reports_in_repo};
+use crate::scanners::{probe_scanners, ScannerStatus};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Pass,
+    Warn,
+    Fail,
+}
+
+struct CheckItem {
+    category: &'static str,
+    level: Level,
+    detail: String,
+}
+
+pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
+    let mut checks = Vec::new();
+
+    // 1. Hardware baseline
+    let hw = scan_hardware_default();
+    let gpu_text = match (&hw.gpu_name, hw.vram_total_mb) {
+        (Some(name), Some(vram)) => format!("{name} ({vram} MB VRAM)"),
+        _ => "CPU/Unified Memory".to_string(),
+    };
+    checks.push(CheckItem {
+        category: "Hardware",
+        level: Level::Pass,
+        detail: format!(
+            "{} cores, {} MB RAM, {}, recommended concurrency = {}",
+            hw.cpu_cores, hw.total_ram_mb, gpu_text, hw.recommended_concurrency
+        ),
+    });
+
+    // 2. Config & Secret Hygiene
+    let (project_root, effective) = match load_effective_for_root(root) {
+        Ok(loaded) => {
+            checks.push(CheckItem {
+                category: "Config",
+                level: Level::Pass,
+                detail: format!(
+                    "Loaded 2-layer config cleanly (no raw api_key, concurrency = {})",
+                    effective_concurrency_text(&loaded.1)
+                ),
+            });
+            loaded
+        }
+        Err(err) => {
+            checks.push(CheckItem {
+                category: "Config",
+                level: Level::Fail,
+                detail: format!("{err}"),
+            });
+            print_report(&checks, quiet);
+            bail!("crux doctor detected critical configuration failure.");
+        }
+    };
+
+    let project_id = compute_project_id(&project_root);
+    let actor = resolve_actor(None, &project_root, &effective.project);
+    checks.push(CheckItem {
+        category: "Identity",
+        level: Level::Pass,
+        detail: format!("project_id={project_id}, actor={} ({:?})", actor.name, actor.source),
+    });
+
+    // 3. Providers (Env Var Secret Check + Reachability)
+    let client = Client::builder().timeout(Duration::from_secs(3)).build()?;
+    for (name, pcfg) in &effective.machine.providers {
+        checks.push(check_provider(&client, name, pcfg).await);
+    }
+
+    // 4. Zero-Leak Reporting & Writability (UE-06)
+    match ensure_safe_reports_dir(&effective.reports_dir, &project_root) {
+        Ok(()) => {
+            let writable = verify_dir_writable(&effective.reports_dir);
+            checks.push(CheckItem {
+                category: "Reports (UE-06)",
+                level: if writable { Level::Pass } else { Level::Fail },
+                detail: if writable {
+                    format!("Safe & writable outside repo ({})", effective.reports_dir.display())
+                } else {
+                    format!("Directory is not writable: {}", effective.reports_dir.display())
+                },
+            });
+        }
+        Err(err) => {
+            checks.push(CheckItem {
+                category: "Reports (UE-06)",
+                level: Level::Fail,
+                detail: format!("{err}"),
+            });
+        }
+    }
+
+    let stray = find_stray_reports_in_repo(&project_root);
+    if stray.is_empty() {
+        checks.push(CheckItem {
+            category: "Repo Hygiene",
+            level: Level::Pass,
+            detail: "No stray CRUX report files found inside working tree".to_string(),
+        });
+    } else {
+        checks.push(CheckItem {
+            category: "Repo Hygiene",
+            level: Level::Warn,
+            detail: format!(
+                "Found {} stray report file(s) inside repo (move outside or add to .gitignore): {}",
+                stray.len(),
+                stray[0].display()
+            ),
+        });
+    }
+
+    // 5. SQLite Queue Health
+    match QueueManager::open(&effective.db_path, effective.machine.queue.clone()) {
+        Ok(_) => checks.push(CheckItem {
+            category: "SQLite Queue",
+            level: Level::Pass,
+            detail: format!("Ready at {}", effective.db_path.display()),
+        }),
+        Err(err) => checks.push(CheckItem {
+            category: "SQLite Queue",
+            level: Level::Fail,
+            detail: format!("{err}"),
+        }),
+    }
+
+    // 6. 0-Token Static Scanners
+    for (name, status) in probe_scanners(&effective.project.scanners.enabled) {
+        match status {
+            ScannerStatus::Available(ver) => checks.push(CheckItem {
+                category: "Scanner",
+                level: Level::Pass,
+                detail: format!("{name} available ({ver})"),
+            }),
+            ScannerStatus::Missing if name == "osv" => {
+                if effective.project.scanners.cve_offline_only {
+                    checks.push(CheckItem {
+                        category: "Scanner",
+                        level: Level::Warn,
+                        detail: "osv-scanner not installed (cve_offline_only = true; CVE scan skipped)"
+                            .to_string(),
+                    });
+                } else {
+                    checks.push(CheckItem {
+                        category: "Scanner",
+                        level: Level::Pass,
+                        detail: "osv-scanner not installed — built-in lockfile + OSV.dev fallback active"
+                            .to_string(),
+                    });
+                }
+            }
+            ScannerStatus::Missing => checks.push(CheckItem {
+                category: "Scanner",
+                level: Level::Warn,
+                detail: format!("{name} not installed (gracefully skipped during scans)"),
+            }),
+        }
+    }
+
+    print_report(&checks, quiet);
+
+    let failures = checks.iter().filter(|c| c.level == Level::Fail).count();
+    if failures > 0 {
+        bail!("crux doctor found {failures} critical issue(s).");
+    }
+    Ok(())
+}
+
+fn effective_concurrency_text(cfg: &crate::config::EffectiveConfig) -> usize {
+    cfg.resolved_concurrency
+}
+
+async fn check_provider(client: &Client, name: &str, cfg: &ProviderConfig) -> CheckItem {
+    // Secret Shield: only inspect presence of env var; NEVER print its value.
+    if let Some(ref env_var) = cfg.api_key_env {
+        let is_set = std::env::var(env_var).is_ok_and(|v| !v.trim().is_empty());
+        if !is_set {
+            return CheckItem {
+                category: "Provider",
+                level: Level::Warn,
+                detail: format!("{name} ({:?}, model={}): env `{env_var}` is MISSING", cfg.provider_type, cfg.model),
+            };
+        }
+    }
+
+    if cfg.provider_type == ProviderType::OpenaiCompatible {
+        let base = cfg
+            .base_url
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:11434/v1")
+            .trim_end_matches('/');
+        let probe_url = format!("{base}/models");
+        match client.get(&probe_url).send().await {
+            Ok(resp) if resp.status().is_success() => CheckItem {
+                category: "Provider",
+                level: Level::Pass,
+                detail: format!("{name} ONLINE at {base} (model={})", cfg.model),
+            },
+            Ok(resp) => CheckItem {
+                category: "Provider",
+                level: Level::Warn,
+                detail: format!("{name} reachable at {base} (HTTP {}, model={})", resp.status(), cfg.model),
+            },
+            Err(_) => CheckItem {
+                category: "Provider",
+                level: Level::Warn,
+                detail: format!("{name} OFFLINE at {base} (start local LLM server before live scan)"),
+            },
+        }
+    } else {
+        let key_note = cfg
+            .api_key_env
+            .as_deref()
+            .map(|e| format!("env `{e}` SET (***)"))
+            .unwrap_or_else(|| "no key env".to_string());
+        CheckItem {
+            category: "Provider",
+            level: Level::Pass,
+            detail: format!("{name} ({:?}, model={}, {key_note})", cfg.provider_type, cfg.model),
+        }
+    }
+}
+
+fn verify_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".crux-write-probe-{}", std::process::id()));
+    let ok = fs::write(&probe, b"ok").is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+fn print_report(checks: &[CheckItem], quiet: bool) {
+    if !quiet {
+        println!("{}", "CRUX Doctor — System & Security Diagnostics".bold().cyan());
+    }
+    for item in checks {
+        if quiet {
+            let tag = match item.level {
+                Level::Pass => "PASS",
+                Level::Warn => "WARN",
+                Level::Fail => "FAIL",
+            };
+            println!("{tag}\t{}\t{}", item.category, item.detail);
+        } else {
+            let badge = match item.level {
+                Level::Pass => "PASS".green().bold().to_string(),
+                Level::Warn => "WARN".yellow().bold().to_string(),
+                Level::Fail => "FAIL".red().bold().to_string(),
+            };
+            println!("  [{}] {:<16} {}", badge, item.category, item.detail);
+        }
+    }
+}

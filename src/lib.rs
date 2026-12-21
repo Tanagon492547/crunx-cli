@@ -1,0 +1,11 @@
+pub mod cli;
+pub mod config;
+pub mod core;
+pub mod fs_perm;
+pub mod hardware;
+pub mod identity;
+pub mod mcp;
+pub mod providers;
+pub mod queue;
+pub mod reporters;
+pub mod scanners;

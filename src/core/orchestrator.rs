@@ -1,0 +1,441 @@
+#[cfg(test)]
+#[path = "orchestrator_tests.rs"]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::cli::ScanFocus;
+use crate::core::distiller::DistilledBrief;
+use crate::core::estimate_tokens;
+use crate::core::graph::{DependencyGraph, GraphNode};
+use crate::core::invariants::{
+    extract_invariants, format_invariants_block, DEFAULT_INVARIANT_BUDGET_TOKENS,
+};
+use crate::providers::{LlmProvider, LlmRequest};
+use crate::queue::QueueManager;
+use crate::reporters::model::{
+    parse_llm_scan_payload, Finding, FindingCategory, FindingSource, LlmScanPayload, TestCase,
+};
+
+const PROMPT_SAFETY_MARGIN_TOKENS: usize = 350;
+const STATIC_SUMMARY_BUDGET_TOKENS: usize = 300;
+const MIN_CODE_CHUNK_TOKENS: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicroTaskKind {
+    Security,
+    Test,
+    Perf,
+}
+
+impl MicroTaskKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Security => "security",
+            Self::Test => "test",
+            Self::Perf => "perf",
+        }
+    }
+
+    fn system_prompt(self) -> &'static str {
+        match self {
+            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Verify static scanner leads, spot logic/auth/injection/PDPA flaws, and avoid false positives. Return ONLY valid JSON: {\"findings\":[{\"id\":\"SEC-01\",\"severity\":\"P0|P1|P2|P3\",\"source\":\"ai\",\"category\":\"security|bug|pdpa\",\"file\":\"...\",\"line\":1,\"title\":\"...\",\"description\":\"...\",\"fix_suggestion\":\"...\",\"evidence\":{\"file\":\"...\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact code snippet\"}}],\"test_cases\":[]}.",
+            Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design high-value edge, negative, auth, and concurrency test cases for the target code. Return ONLY valid JSON: {\"findings\":[],\"test_cases\":[{\"title\":\"...\",\"target_file\":\"...\",\"scenario_type\":\"edge|negative|auth|concurrency\",\"steps\":[\"...\"],\"expected_result\":\"...\",\"code_snippet\":null,\"evidence\":{\"file\":\"...\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact code snippet\"}}]}.",
+            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Identify unnecessary allocations, N+1 queries, blocking I/O, or memory risks. Return ONLY valid JSON: {\"findings\":[{\"id\":\"PERF-01\",\"severity\":\"P1|P2|P3\",\"source\":\"ai\",\"category\":\"perf\",\"file\":\"...\",\"line\":1,\"title\":\"...\",\"description\":\"...\",\"fix_suggestion\":\"...\",\"evidence\":{\"file\":\"...\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact code snippet\"}}],\"test_cases\":[]}.",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MicroTaskPlan {
+    pub chunk_index: usize,
+    pub kind: MicroTaskKind,
+    pub node_indices: Vec<usize>,
+    pub estimated_tokens: usize,
+}
+
+pub struct OrchestratorInput<'a> {
+    pub project_root: &'a Path,
+    pub job_id: Option<&'a str>,
+    pub brief: &'a DistilledBrief,
+    pub graph: &'a DependencyGraph,
+    pub static_findings: &'a [Finding],
+    pub focus: ScanFocus,
+    pub context_budget_tokens: usize,
+    pub max_output_tokens: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrchestratorOutput {
+    pub model: String,
+    pub findings: Vec<Finding>,
+    pub test_cases: Vec<TestCase>,
+    pub total_prompt_tokens: usize,
+    pub total_completion_tokens: usize,
+    pub unverified_count: usize,
+    pub micro_tasks_planned: usize,
+    pub micro_tasks_executed: usize,
+    pub resumed_from_checkpoints: usize,
+    pub invariants_count: usize,
+}
+
+pub fn focus_to_tasks(focus: ScanFocus) -> Vec<MicroTaskKind> {
+    match focus {
+        ScanFocus::Security => vec![MicroTaskKind::Security],
+        ScanFocus::Test => vec![MicroTaskKind::Test],
+        ScanFocus::Perf => vec![MicroTaskKind::Perf],
+        ScanFocus::All => vec![MicroTaskKind::Security, MicroTaskKind::Test],
+    }
+}
+
+/// Computes Token Ledger metrics (Reuse >= 2: `cli/scan.rs` and `mcp/tools.rs`).
+pub fn compute_token_stats(
+    brief: &DistilledBrief,
+    graph: &DependencyGraph,
+    prompt_tokens_reported: usize,
+    completion_tokens: usize,
+    is_cloud_provider: bool,
+) -> crate::reporters::model::TokenStats {
+    let raw_context_tokens = brief.raw_tokens + graph.raw_code_tokens;
+    let prompt_tokens = prompt_tokens_reported.max(brief.estimated_tokens + graph.total_code_tokens);
+    let distill_saved_tokens = raw_context_tokens.saturating_sub(prompt_tokens);
+    let provider_mode = if is_cloud_provider { "cloud" } else { "local" }.to_string();
+    let estimated_cloud_tokens_saved = if is_cloud_provider {
+        distill_saved_tokens
+    } else {
+        raw_context_tokens.saturating_add(completion_tokens)
+    };
+
+    crate::reporters::model::TokenStats {
+        raw_context_tokens,
+        prompt_tokens,
+        completion_tokens,
+        distill_saved_tokens,
+        provider_mode,
+        estimated_cloud_tokens_saved,
+    }
+}
+
+/// Plans budget-safe micro-task chunks so no single prompt exceeds `context_budget_tokens`.
+pub fn plan_micro_tasks(
+    brief: &DistilledBrief,
+    invariants: &[String],
+    static_findings: &[Finding],
+    graph: &DependencyGraph,
+    focus: ScanFocus,
+    context_budget_tokens: usize,
+) -> Vec<MicroTaskPlan> {
+    if graph.nodes.is_empty() {
+        return Vec::new();
+    }
+
+    let inv_block = format_invariants_block(invariants);
+    let static_block = format_static_summary(static_findings, STATIC_SUMMARY_BUDGET_TOKENS);
+    let fixed_overhead = estimate_tokens(&brief.content)
+        + estimate_tokens(&inv_block)
+        + estimate_tokens(&static_block)
+        + PROMPT_SAFETY_MARGIN_TOKENS;
+
+    let code_budget = context_budget_tokens
+        .saturating_sub(fixed_overhead)
+        .max(MIN_CODE_CHUNK_TOKENS);
+
+    let node_groups = pack_nodes_into_chunks(&graph.nodes, code_budget);
+    let tasks = focus_to_tasks(focus);
+
+    let mut plan = Vec::with_capacity(node_groups.len() * tasks.len());
+    let mut chunk_index = 0usize;
+
+    for group in &node_groups {
+        let code_tokens: usize = group
+            .iter()
+            .map(|&idx| graph.nodes[idx].estimated_tokens.min(code_budget))
+            .sum();
+        for &kind in &tasks {
+            let est = (fixed_overhead + code_tokens).min(context_budget_tokens);
+            plan.push(MicroTaskPlan {
+                chunk_index,
+                kind,
+                node_indices: group.clone(),
+                estimated_tokens: est,
+            });
+            chunk_index += 1;
+        }
+    }
+
+    plan
+}
+
+/// Executes hybrid static+AI micro-tasks with Invariant Memory, SQLite checkpoints,
+/// deduplication, and deterministic `P0 -> P3` sorting.
+pub async fn run_hybrid_scan(
+    input: OrchestratorInput<'_>,
+    provider: &dyn LlmProvider,
+    queue: Option<&QueueManager>,
+) -> Result<OrchestratorOutput> {
+    let invariants = extract_invariants(&input.brief.content, DEFAULT_INVARIANT_BUDGET_TOKENS);
+    let inv_block = format_invariants_block(&invariants);
+    let static_block = format_static_summary(input.static_findings, STATIC_SUMMARY_BUDGET_TOKENS);
+
+    let plan = plan_micro_tasks(
+        input.brief,
+        &invariants,
+        input.static_findings,
+        input.graph,
+        input.focus,
+        input.context_budget_tokens,
+    );
+
+    let mut checkpoint_map: HashMap<usize, LlmScanPayload> = HashMap::new();
+    if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
+        if let Ok(existing) = qm.load_checkpoints(job_id) {
+            for cp in existing {
+                if let Ok(payload) = serde_json::from_str::<LlmScanPayload>(&cp.result_json) {
+                    checkpoint_map.insert(cp.chunk_index, payload);
+                }
+            }
+        }
+    }
+
+    let fixed_overhead = estimate_tokens(&input.brief.content)
+        + estimate_tokens(&inv_block)
+        + estimate_tokens(&static_block)
+        + PROMPT_SAFETY_MARGIN_TOKENS;
+    let code_budget = input
+        .context_budget_tokens
+        .saturating_sub(fixed_overhead)
+        .max(MIN_CODE_CHUNK_TOKENS);
+
+    let mut ai_findings = Vec::new();
+    let mut ai_tests = Vec::new();
+    let mut total_prompt_tokens = 0usize;
+    let mut total_completion_tokens = 0usize;
+    let mut executed = 0usize;
+    let mut resumed = 0usize;
+    let mut resolved_model = provider.model().to_string();
+
+    for task in &plan {
+        if let Some(cached) = checkpoint_map.get(&task.chunk_index) {
+            resumed += 1;
+            ai_findings.extend(cached.findings.clone());
+            ai_tests.extend(cached.test_cases.clone());
+            continue;
+        }
+
+        let user_prompt = build_micro_task_prompt(
+            input.brief,
+            &inv_block,
+            &static_block,
+            input.graph,
+            &task.node_indices,
+            code_budget,
+        );
+
+        let req = LlmRequest {
+            system_prompt: task.kind.system_prompt().to_string(),
+            user_prompt,
+            max_output_tokens: input.max_output_tokens,
+            temperature: 0.1,
+        };
+
+        let resp = provider.complete(&req).await?;
+        executed += 1;
+        resolved_model = resp.model;
+        total_prompt_tokens += resp.prompt_tokens.unwrap_or(task.estimated_tokens);
+        total_completion_tokens += resp.completion_tokens.unwrap_or(0);
+
+        let default_file = task
+            .node_indices
+            .first()
+            .and_then(|&i| input.graph.nodes.get(i))
+            .map(|n| n.rel_path.as_str())
+            .unwrap_or("unknown");
+
+        let parsed = parse_llm_scan_payload(&resp.content, default_file);
+        if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
+            let serialized = serde_json::to_string(&parsed)?;
+            let step = format!(
+                "{} ({}/{})",
+                task.kind.label(),
+                task.chunk_index + 1,
+                plan.len()
+            );
+            qm.save_checkpoint(job_id, task.chunk_index, &serialized, &step)?;
+        }
+
+        ai_findings.extend(parsed.findings);
+        ai_tests.extend(parsed.test_cases);
+    }
+
+    let mut findings = merge_and_dedupe_findings(input.static_findings, &ai_findings);
+    let mut test_cases = dedupe_test_cases(&ai_tests);
+    let verification =
+        crate::core::verifier::verify_receipts(input.project_root, &mut findings, &mut test_cases);
+
+    Ok(OrchestratorOutput {
+        model: resolved_model,
+        findings,
+        test_cases,
+        total_prompt_tokens,
+        total_completion_tokens,
+        unverified_count: verification.unverified_count,
+        micro_tasks_planned: plan.len(),
+        micro_tasks_executed: executed,
+        resumed_from_checkpoints: resumed,
+        invariants_count: invariants.len(),
+    })
+}
+
+fn pack_nodes_into_chunks(nodes: &[GraphNode], code_budget: usize) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_tokens = 0usize;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let cost = node.estimated_tokens.max(1);
+        if !current.is_empty() && current_tokens + cost > code_budget {
+            groups.push(current);
+            current = Vec::new();
+            current_tokens = 0;
+        }
+        current.push(idx);
+        current_tokens += cost;
+    }
+
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+fn build_micro_task_prompt(
+    brief: &DistilledBrief,
+    inv_block: &str,
+    static_block: &str,
+    graph: &DependencyGraph,
+    node_indices: &[usize],
+    code_budget_tokens: usize,
+) -> String {
+    let mut prompt = String::new();
+    if !brief.content.trim().is_empty() {
+        prompt.push_str("## Active Project Brief\n");
+        prompt.push_str(&brief.content);
+        prompt.push_str("\n\n");
+    }
+    if !inv_block.is_empty() {
+        prompt.push_str(inv_block);
+        prompt.push('\n');
+    }
+    if !static_block.is_empty() {
+        prompt.push_str(static_block);
+        prompt.push('\n');
+    }
+
+    prompt.push_str("## Code Chunk\n");
+    let max_chars = code_budget_tokens.saturating_mul(4);
+    let mut used_chars = 0usize;
+
+    for &idx in node_indices {
+        let node = &graph.nodes[idx];
+        let kind = if node.is_skeleton { "skeleton" } else { "full" };
+        let remaining = max_chars.saturating_sub(used_chars);
+        if remaining < 64 {
+            break;
+        }
+        let body: String = node.content.chars().take(remaining).collect();
+        used_chars += body.chars().count();
+        prompt.push_str(&format!(
+            "\n### File: {} (Hop {}, {})\n```\n{}\n```\n",
+            node.rel_path, node.hop, kind, body
+        ));
+    }
+
+    prompt
+}
+
+fn format_static_summary(findings: &[Finding], max_tokens: usize) -> String {
+    if findings.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Static Scanner Leads (0-Token Verified)\n");
+    let mut used = estimate_tokens(&out);
+
+    for f in findings {
+        let loc = match f.line {
+            Some(line) => format!("{}:{}", f.file, line),
+            None => f.file.clone(),
+        };
+        let line = format!("- [{:?}] {} ({loc}): {}\n", f.severity, f.title, f.description);
+        let cost = estimate_tokens(&line);
+        if used + cost > max_tokens {
+            out.push_str("- ...[additional static findings omitted to fit budget]\n");
+            break;
+        }
+        used += cost;
+        out.push_str(&line);
+    }
+    out
+}
+
+pub fn merge_and_dedupe_findings(static_findings: &[Finding], ai_findings: &[Finding]) -> Vec<Finding> {
+    let mut deduped: BTreeMap<(String, usize, u8), Finding> = BTreeMap::new();
+
+    for finding in static_findings.iter().chain(ai_findings.iter()) {
+        let key = (
+            finding.file.to_ascii_lowercase(),
+            finding.line.unwrap_or(0) / 3,
+            category_code(finding.category),
+        );
+
+        match deduped.get(&key) {
+            Some(existing) if !should_replace(existing, finding) => {}
+            _ => {
+                deduped.insert(key, finding.clone());
+            }
+        }
+    }
+
+    let mut out: Vec<Finding> = deduped.into_values().collect();
+    out.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    out
+}
+
+fn should_replace(existing: &Finding, candidate: &Finding) -> bool {
+    if candidate.severity != existing.severity {
+        return candidate.severity < existing.severity; // P0 < P1 < P2 < P3
+    }
+    existing.source == FindingSource::Ai && candidate.source == FindingSource::Static
+}
+
+fn category_code(cat: FindingCategory) -> u8 {
+    match cat {
+        FindingCategory::Security => 0,
+        FindingCategory::Bug => 1,
+        FindingCategory::Perf => 2,
+        FindingCategory::Pdpa => 3,
+    }
+}
+
+fn dedupe_test_cases(cases: &[TestCase]) -> Vec<TestCase> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tc in cases {
+        let key = format!(
+            "{}::{}",
+            tc.target_file.to_ascii_lowercase(),
+            tc.title.trim().to_ascii_lowercase()
+        );
+        if seen.insert(key) {
+            out.push(tc.clone());
+        }
+    }
+    out
+}

@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local state & planning docs (NEVER commit)
+docs-state-work/
+.omc/
+
+# Secrets & local environment
+.env
+.env.*
+*.p12
+*.pem
+*.key
+
+# Local CRUX config & scan reports (Zero-Leak Rule)
+.crux.local.toml
+reports/
+*.crux-report.md
+*.crux-report.json
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

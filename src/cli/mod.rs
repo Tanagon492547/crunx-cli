@@ -1,0 +1,279 @@
+pub mod doctor;
+pub mod init;
+pub mod queue;
+pub mod report;
+pub mod scan;
+pub mod stats;
+pub mod ui;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "crux",
+    version,
+    about = "CRUX — Self-Hosted Local AI Gateway & State-Driven DevSecOps Orchestrator",
+    propagate_version = true
+)]
+pub struct Cli {
+    /// Suppress decorative UI and mascot output
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+
+    /// Override 0-token actor/lane identity
+    #[arg(long, global = true, value_name = "NAME")]
+    pub actor: Option<String>,
+
+    /// Override project root directory boundary
+    #[arg(long, global = true, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScanFocus {
+    All,
+    Security,
+    Test,
+    Perf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReportFormat {
+    Md,
+    Json,
+    Html,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Scan local hardware (RAM/VRAM) and initialize ~/.crux/config.toml
+    Init {
+        /// Overwrite existing machine config if present
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Verify providers, static scanners, permissions, and repo safety (UE-06)
+    Doctor,
+
+    /// Run a hybrid 0-token + AI security/test scan
+    Scan {
+        /// Target file or directory (defaults to project root or --diff scope)
+        target: Option<PathBuf>,
+
+        /// Scan only files modified in git diff
+        #[arg(long)]
+        diff: bool,
+
+        /// Estimate files, dependency hops, and token budget without calling an LLM (0 Token)
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Focus micro-tasking prompts on a specific area
+        #[arg(long, value_enum, default_value_t = ScanFocus::All)]
+        focus: ScanFocus,
+
+        /// Report output format
+        #[arg(long, value_enum, default_value_t = ReportFormat::Md)]
+        format: ReportFormat,
+
+        /// Do not persist scan reports on disk after returning output
+        #[arg(long)]
+        ephemeral: bool,
+    },
+
+    /// Check progress of a specific job or the current project's active job
+    Status {
+        /// Specific job ID to inspect
+        job_id: Option<String>,
+    },
+
+    /// Display strict FIFO queue (scoped to current project by default)
+    Queue {
+        /// Show queued jobs across all projects
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Cancel a queued or running job
+    Cancel {
+        /// Job ID to cancel
+        job_id: String,
+    },
+
+    /// Read the latest or a specific isolated scan report
+    Report {
+        /// Report target ('latest' or job ID)
+        #[arg(default_value = "latest")]
+        target: String,
+
+        /// Include reports across all projects
+        #[arg(long)]
+        all: bool,
+
+        /// Output format override
+        #[arg(long, value_enum)]
+        format: Option<ReportFormat>,
+    },
+
+    /// Display Token Ledger savings and project leaderboard
+    Stats {
+        /// Show token savings for the current actor (default)
+        #[arg(long)]
+        me: bool,
+
+        /// Show token savings leaderboard for the current project
+        #[arg(long)]
+        leaderboard: bool,
+
+        /// Time window: 7, 30, positive integer days, or 'all'
+        #[arg(long, default_value = "30")]
+        days: String,
+
+        /// Aggregate stats across all projects
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Start the self-hosted Team HTTP daemon
+    Serve {
+        /// Bind host address
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Bind TCP port
+        #[arg(long, default_value_t = 4815)]
+        port: u16,
+
+        /// Keep reports ephemeral in server mode
+        #[arg(long)]
+        ephemeral: bool,
+    },
+
+    /// Start the Async MCP Server over stdio (strictly silent stdout for non-JSON-RPC)
+    Mcp,
+}
+
+pub async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Commands::Init { force } => init::execute(force, cli.quiet)?,
+        Commands::Doctor => doctor::execute(cli.quiet, cli.root).await?,
+        Commands::Scan {
+            target,
+            diff,
+            dry_run,
+            focus,
+            format,
+            ephemeral,
+        } => {
+            scan::execute(scan::ScanOptions {
+                target,
+                diff,
+                dry_run,
+                focus,
+                format,
+                ephemeral,
+                quiet: cli.quiet,
+                actor: cli.actor,
+                root: cli.root,
+            })
+            .await?;
+        }
+        Commands::Status { job_id } => queue::execute_status(job_id, cli.root)?,
+        Commands::Queue { all } => queue::execute_queue(all, cli.quiet, cli.actor, cli.root)?,
+        Commands::Cancel { job_id } => queue::execute_cancel(job_id, cli.root)?,
+        Commands::Report {
+            target,
+            all,
+            format,
+        } => report::execute(report::ReportOptions {
+            target,
+            all,
+            format,
+            actor: cli.actor,
+            root: cli.root,
+        })?,
+        Commands::Stats {
+            me,
+            leaderboard,
+            days,
+            all,
+        } => stats::execute(stats::StatsOptions {
+            me,
+            leaderboard,
+            days,
+            all,
+            quiet: cli.quiet,
+            actor: cli.actor,
+            root: cli.root,
+        })?,
+        Commands::Serve { .. } => {
+            eprintln!("[crux] `serve` is scheduled for Step 3.2.");
+        }
+        Commands::Mcp => {
+            // Non-Negotiable Rule #4: Never print banners, mascots, or logs to stdout.
+            crate::mcp::serve_stdio(cli.root, cli.actor).await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_ten_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["crux", "init", "--force"],
+            &["crux", "doctor"],
+            &["crux", "scan", "src", "--diff", "--dry-run", "--focus", "security", "--ephemeral"],
+            &["crux", "status", "job-123"],
+            &["crux", "queue", "--all"],
+            &["crux", "cancel", "job-123"],
+            &["crux", "report", "latest", "--format", "json"],
+            &["crux", "stats", "--leaderboard", "--days", "7", "--all"],
+            &["crux", "serve", "--host", "127.0.0.1", "--port", "9000", "--ephemeral"],
+            &["crux", "--quiet", "--actor", "athen", "mcp"],
+        ];
+
+        for args in cases {
+            let parsed = Cli::try_parse_from(*args);
+            assert!(parsed.is_ok(), "failed to parse {:?}: {:?}", args, parsed.err());
+        }
+    }
+
+    #[test]
+    fn parses_global_flags_in_any_position() {
+        let cli = Cli::try_parse_from([
+            "crux",
+            "scan",
+            "--dry-run",
+            "--quiet",
+            "--actor",
+            "athen",
+            "--root",
+            ".",
+        ])
+        .expect("should parse global flags after subcommand");
+
+        assert!(cli.quiet);
+        assert_eq!(cli.actor.as_deref(), Some("athen"));
+        assert_eq!(cli.root, Some(PathBuf::from(".")));
+        match cli.command {
+            Commands::Scan { dry_run, focus, format, .. } => {
+                assert!(dry_run);
+                assert_eq!(focus, ScanFocus::All);
+                assert_eq!(format, ReportFormat::Md);
+            }
+            other => panic!("expected Scan command, got {:?}", other),
+        }
+    }
+}
