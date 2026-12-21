@@ -6,6 +6,8 @@
 # Local state & planning docs (NEVER commit)
 docs-state-work/
 .omc/
+crux_ai_cli_execution_guide.md
+crux_project_blueprint.html
 
 # Secrets & local environment
 .env

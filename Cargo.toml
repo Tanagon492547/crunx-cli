@@ -5,6 +5,7 @@ edition = "2021"
 description = "Self-Hosted Local AI Gateway & State-Driven DevSecOps Orchestrator"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/Tanagon492547/crux-cli"
 keywords = ["cli", "devsecops", "mcp", "llm", "security"]
 categories = ["command-line-utilities", "development-tools"]
 
