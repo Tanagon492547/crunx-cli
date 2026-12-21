@@ -1,0 +1,236 @@
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use reqwest::{Client, StatusCode};
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use crate::config::machine::{MachineConfig, ProviderConfig, ProviderType};
+use crate::config::project::ProjectConfig;
+use crate::config::EffectiveConfig;
+use crate::queue::QueueManager;
+use crate::server::auth::RateLimiter;
+use crate::server::build_router;
+use crate::server::dto::{RemoteCodeNode, SubmitJobRequest, SubmitJobResponse};
+use crate::server::routes::ServerState;
+
+const TEST_TOKEN: &str = "TEST_CRUX_DAEMON_TOKEN_001";
+
+async fn spawn_mock_llm() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 16384];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"model":"mock:7b","choices":[{"message":{"content":"{\"findings\":[],\"test_cases\":[]}"}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+async fn spawn_test_server(
+    dir: &std::path::Path,
+    llm_base_url: String,
+    rate_limit: u32,
+    max_request_mb: usize,
+    ephemeral: bool,
+) -> (String, std::path::PathBuf) {
+    let reports_dir = dir.join("reports");
+    let db_path = dir.join("queue.db");
+    let mut machine = MachineConfig::default();
+    machine.server.rate_limit_per_minute = rate_limit;
+    machine.server.max_request_mb = max_request_mb;
+    machine.providers.insert(
+        "local_main".to_string(),
+        ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(llm_base_url),
+            model: "mock:7b".to_string(),
+            api_key_env: None,
+            api_key: None,
+        },
+    );
+
+    let queue = Arc::new(QueueManager::open(&db_path, machine.queue.clone()).unwrap());
+    let effective = EffectiveConfig {
+        machine,
+        project: ProjectConfig::default(),
+        db_path,
+        reports_dir: reports_dir.clone(),
+        resolved_concurrency: 1,
+    };
+
+    let state = Arc::new(ServerState {
+        expected_token: TEST_TOKEN.to_string(),
+        effective,
+        queue,
+        rate_limiter: Arc::new(RateLimiter::new(rate_limit)),
+        server_ephemeral: ephemeral,
+        ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    (format!("http://{addr}"), reports_dir)
+}
+
+fn sample_req(project_id: &str, actor: &str, content: &str) -> SubmitJobRequest {
+    SubmitJobRequest {
+        project_id: project_id.to_string(),
+        actor: actor.to_string(),
+        project_name: "demo".to_string(),
+        target_scope: "src/app.rs".to_string(),
+        focus: "security".to_string(),
+        ephemeral: true,
+        brief_content: "brief".to_string(),
+        brief_raw_tokens: 10,
+        brief_tokens: 5,
+        graph_raw_code_tokens: 20,
+        nodes: vec![RemoteCodeNode {
+            rel_path: "src/app.rs".to_string(),
+            hop: 0,
+            is_skeleton: false,
+            content: content.to_string(),
+            estimated_tokens: 10,
+        }],
+        static_findings: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn enforces_auth_rate_limit_body_limit_isolation_and_ephemeral() {
+    let dir = tempdir().unwrap();
+    let (llm_url, _llm) = spawn_mock_llm().await;
+    let (base, reports_dir) = spawn_test_server(dir.path(), llm_url, 10, 1, true).await;
+    let client = Client::new();
+
+    // 1. Health endpoint is public
+    let health = client.get(format!("{base}/api/health")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // 2. Missing / wrong Bearer token => 401
+    let no_auth = client.get(format!("{base}/api/queue")).send().await.unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+    let bad_auth = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth("WRONG_TOKEN")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Oversized payload (>1MB) => 413
+    let huge = "x".repeat(1_200_000);
+    let too_big = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&sample_req("proj-a", "alice", &huge))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 4. Submit ephemeral job => 202
+    let submit = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&sample_req("proj-a", "alice", "fn ok() {}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), StatusCode::ACCEPTED);
+    let ticket: SubmitJobResponse = submit.json().await.unwrap();
+
+    // 5. Cross-project / cross-actor access => 403 (UE-02)
+    let forbidden = client
+        .get(format!(
+            "{base}/api/jobs/{}?project_id=proj-b&actor=bob",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 6. Wait for completion -> first fetch returns report, second fetch returns 410 Gone
+    let mut got_report = false;
+    for _ in 0..30 {
+        let resp = client
+            .get(format!(
+                "{base}/api/jobs/{}?project_id=proj-a&actor=alice",
+                ticket.job_id
+            ))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        if body["status"] == "completed" {
+            assert!(body["report"].is_object());
+            got_report = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(got_report, "expected ephemeral job to complete and return report");
+
+    let second = client
+        .get(format!(
+            "{base}/api/jobs/{}?project_id=proj-a&actor=alice",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::GONE);
+
+    // Ephemeral mode wrote ZERO files to server's reports_dir
+    assert!(!reports_dir.exists() || fs::read_dir(&reports_dir).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn rate_limiter_returns_429_with_retry_after() {
+    let dir = tempdir().unwrap();
+    let (llm_url, _llm) = spawn_mock_llm().await;
+    let (base, _) = spawn_test_server(dir.path(), llm_url, 2, 1, true).await;
+    let client = Client::new();
+
+    for _ in 0..2 {
+        let r = client
+            .get(format!("{base}/api/queue"))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    let blocked = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().contains_key("retry-after"));
+}

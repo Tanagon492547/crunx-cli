@@ -1,0 +1,148 @@
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use reqwest::Client;
+
+use crate::reporters::model::ScanReport;
+use crate::server::dto::{
+    JobStatusResponse, QueueEntry, QueueListResponse, SubmitJobRequest, SubmitJobResponse,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+pub async fn submit_and_wait(
+    server_url: &str,
+    token: &str,
+    req: &SubmitJobRequest,
+    timeout_sec: u64,
+    quiet: bool,
+) -> Result<ScanReport> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("Failed to initialize HTTP client for remote CRUX server")?;
+
+    let resp = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(token)
+        .json(req)
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server rejected job (HTTP {status}): {body}");
+    }
+
+    let ticket: SubmitJobResponse = resp
+        .json()
+        .await
+        .context("Failed to parse remote job ticket")?;
+
+    if !quiet {
+        eprintln!(
+            "[crux remote] Ticket `{}` ({}): position #{} | ahead: [{}] | ETA ~{}s | {} micro-tasks",
+            ticket.job_id,
+            ticket.status,
+            ticket.position,
+            if ticket.ahead_actors.is_empty() {
+                "none".to_string()
+            } else {
+                ticket.ahead_actors.join(", ")
+            },
+            ticket.estimated_wait_sec,
+            ticket.micro_tasks
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(30));
+    let poll_url = format!("{base}/api/jobs/{}", ticket.job_id);
+
+    loop {
+        if Instant::now() >= deadline {
+            bail!(
+                "Timed out waiting for remote job '{}' after {}s",
+                ticket.job_id,
+                timeout_sec
+            );
+        }
+
+        let status_resp = client
+            .get(&poll_url)
+            .query(&[("project_id", &req.project_id), ("actor", &req.actor)])
+            .bearer_auth(token)
+            .send()
+            .await
+            .with_context(|| format!("Failed polling job '{}' on {base}", ticket.job_id))?;
+
+        if !status_resp.status().is_success() {
+            let status = status_resp.status();
+            let body = status_resp.text().await.unwrap_or_default();
+            bail!("CRUX server status error (HTTP {status}): {body}");
+        }
+
+        let state: JobStatusResponse = status_resp
+            .json()
+            .await
+            .context("Failed to parse remote job status")?;
+
+        match state.status.as_str() {
+            "completed" => {
+                return state.report.context(
+                    "Remote job completed, but server returned no report payload (ephemeral report may already be retrieved).",
+                );
+            }
+            "failed" | "cancelled" => {
+                bail!(
+                    "Remote job '{}' ended with status '{}' ({})",
+                    state.job_id,
+                    state.status,
+                    state.current_step
+                );
+            }
+            _ => {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+pub async fn fetch_queue(
+    server_url: &str,
+    token: &str,
+    project_id: Option<&str>,
+    actor: &str,
+) -> Result<Vec<QueueEntry>> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("Failed to initialize HTTP client for remote queue")?;
+
+    let mut req = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth(token)
+        .query(&[("actor", actor)]);
+    if let Some(pid) = project_id {
+        req = req.query(&[("project_id", pid)]);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server queue error (HTTP {status}): {body}");
+    }
+
+    let body: QueueListResponse = resp
+        .json()
+        .await
+        .context("Failed to parse remote queue response")?;
+    Ok(body.jobs)
+}

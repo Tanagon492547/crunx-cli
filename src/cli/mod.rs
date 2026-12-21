@@ -1,6 +1,7 @@
 pub mod doctor;
 pub mod init;
 pub mod queue;
+pub mod remote;
 pub mod report;
 pub mod scan;
 pub mod stats;
@@ -41,6 +42,26 @@ pub enum ScanFocus {
     Security,
     Test,
     Perf,
+}
+
+impl ScanFocus {
+    pub fn parse_lenient(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("security") => Self::Security,
+            Some("test") => Self::Test,
+            Some("perf") => Self::Perf,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Security => "security",
+            Self::Test => "test",
+            Self::Perf => "perf",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -186,7 +207,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await?;
         }
         Commands::Status { job_id } => queue::execute_status(job_id, cli.root)?,
-        Commands::Queue { all } => queue::execute_queue(all, cli.quiet, cli.actor, cli.root)?,
+        Commands::Queue { all } => {
+            queue::execute_queue(all, cli.quiet, cli.actor, cli.root).await?;
+        }
         Commands::Cancel { job_id } => queue::execute_cancel(job_id, cli.root)?,
         Commands::Report {
             target,
@@ -213,8 +236,12 @@ pub async fn run(cli: Cli) -> Result<()> {
             actor: cli.actor,
             root: cli.root,
         })?,
-        Commands::Serve { .. } => {
-            eprintln!("[crux] `serve` is scheduled for Step 3.2.");
+        Commands::Serve {
+            host,
+            port,
+            ephemeral,
+        } => {
+            crate::server::serve(host, port, ephemeral, cli.quiet).await?;
         }
         Commands::Mcp => {
             // Non-Negotiable Rule #4: Never print banners, mascots, or logs to stdout.

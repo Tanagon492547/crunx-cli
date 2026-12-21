@@ -135,11 +135,34 @@ impl Default for RoutingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ServerConfig {
+    pub auth_token_env: String,
+    pub rate_limit_per_minute: u32,
+    pub max_request_mb: usize,
+    /// Captured solely to reject raw secrets in config files (Rule #4).
+    #[serde(default, skip_serializing)]
+    pub auth_token: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            auth_token_env: "CRUX_SERVER_TOKEN".to_string(),
+            rate_limit_per_minute: 30,
+            max_request_mb: 2,
+            auth_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MachineConfig {
     pub hardware: HardwareConfig,
     pub queue: QueueConfig,
     pub budget: BudgetConfig,
     pub mcp: McpConfig,
+    pub server: ServerConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub routing: RoutingConfig,
     pub server_url: Option<String>,
@@ -164,6 +187,7 @@ impl Default for MachineConfig {
             queue: QueueConfig::default(),
             budget: BudgetConfig::default(),
             mcp: McpConfig::default(),
+            server: ServerConfig::default(),
             providers,
             routing: RoutingConfig::default(),
             server_url: None,
@@ -202,7 +226,29 @@ impl MachineConfig {
             }
         }
 
+        if self.server.auth_token.is_some() {
+            bail!(
+                "Security error in [server]: raw `auth_token` is forbidden in config files. Use `auth_token_env = \"CRUX_SERVER_TOKEN\"` instead."
+            );
+        }
+        if !is_valid_env_var_name(&self.server.auth_token_env) {
+            bail!(
+                "Security error in [server]: `auth_token_env` must be an UPPER_SNAKE_CASE environment variable name."
+            );
+        }
+
         Ok(())
+    }
+}
+
+/// Resolves mandatory Bearer token for `crux serve` / remote CLI strictly from env (D6).
+pub fn resolve_server_token(cfg: &ServerConfig) -> Result<String> {
+    let env_name = &cfg.auth_token_env;
+    match std::env::var(env_name) {
+        Ok(val) if !val.trim().is_empty() => Ok(val),
+        _ => bail!(
+            "Server auth token missing: environment variable '{env_name}' is not set or empty. Set it before running `crux serve` or remote CLI commands (e.g. PowerShell: `$env:{env_name} = \"<your-random-token>\"`)."
+        ),
     }
 }
 

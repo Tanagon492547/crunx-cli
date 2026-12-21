@@ -1,37 +1,63 @@
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use owo_colors::OwoColorize;
 
-use crate::config::{
-    default_machine_config_path, load_machine_config, load_project_config, merge_configs,
-    EffectiveConfig,
-};
-use crate::hardware::scanner::scan_hardware_default;
+use crate::cli::remote;
+use crate::config::load_effective_for_root;
+use crate::config::machine::resolve_server_token;
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::queue::model::JobRecord;
 use crate::queue::QueueManager;
 
-fn load_context(root: Option<PathBuf>) -> Result<(PathBuf, EffectiveConfig, String)> {
-    let project_root = match root {
-        Some(path) => path,
-        None => std::env::current_dir().context("Unable to determine current directory")?,
-    };
-    let machine_cfg = load_machine_config(&default_machine_config_path()?)?;
-    let project_cfg = load_project_config(&project_root)?;
-    let hw = scan_hardware_default();
-    let effective = merge_configs(machine_cfg, project_cfg, &hw)?;
+pub async fn execute_queue(
+    all: bool,
+    quiet: bool,
+    actor_override: Option<String>,
+    root: Option<PathBuf>,
+) -> Result<()> {
+    let (project_root, effective) = load_effective_for_root(root)?;
     let project_id = compute_project_id(&project_root);
-    Ok((project_root, effective, project_id))
-}
-
-pub fn execute_queue(all: bool, quiet: bool, actor_override: Option<String>, root: Option<PathBuf>) -> Result<()> {
-    let (project_root, effective, project_id) = load_context(root)?;
     let current_actor = resolve_actor(actor_override.as_deref(), &project_root, &effective.project);
+    let scope = if all { None } else { Some(project_id.as_str()) };
+
+    if let Some(ref server_url) = effective.machine.server_url {
+        let token = resolve_server_token(&effective.machine.server)?;
+        let entries = remote::fetch_queue(server_url, &token, scope, &current_actor.name).await?;
+        if quiet {
+            for e in &entries {
+                println!("{}\t{}\t{}\t{}", e.job_id, e.status, e.project_id, e.target);
+            }
+            return Ok(());
+        }
+        let header = if all {
+            format!("CRUX Remote FIFO Queue ({server_url}, All Projects)")
+        } else {
+            format!("CRUX Remote FIFO Queue ({server_url}, {project_id})")
+        };
+        println!("{}", header.bold().cyan());
+        if entries.is_empty() {
+            println!("  Queue is empty.");
+            return Ok(());
+        }
+        for (idx, e) in entries.iter().enumerate() {
+            println!(
+                "  #{:<2} [{}] {:<8} | {:<14} | {:<20} | {}/{} chunks ({})",
+                idx + 1,
+                e.status,
+                e.job_id,
+                e.actor,
+                e.target,
+                e.completed_chunks,
+                e.total_chunks,
+                e.current_step
+            );
+        }
+        return Ok(());
+    }
+
     let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
     let _ = qm.reclaim_timed_out_jobs();
-
-    let scope = if all { None } else { Some(project_id.as_str()) };
     let jobs = qm.list_queue(scope, false)?;
 
     if quiet {
@@ -76,7 +102,8 @@ pub fn execute_queue(all: bool, quiet: bool, actor_override: Option<String>, roo
 }
 
 pub fn execute_status(job_id: Option<String>, root: Option<PathBuf>) -> Result<()> {
-    let (_project_root, effective, project_id) = load_context(root)?;
+    let (project_root, effective) = load_effective_for_root(root)?;
+    let project_id = compute_project_id(&project_root);
     let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
 
     let job = match job_id {
@@ -94,7 +121,8 @@ pub fn execute_status(job_id: Option<String>, root: Option<PathBuf>) -> Result<(
 }
 
 pub fn execute_cancel(job_id: String, root: Option<PathBuf>) -> Result<()> {
-    let (_project_root, effective, project_id) = load_context(root)?;
+    let (project_root, effective) = load_effective_for_root(root)?;
+    let project_id = compute_project_id(&project_root);
     let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
 
     if qm.cancel_job(&job_id, Some(&project_id))? {

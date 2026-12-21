@@ -5,6 +5,7 @@ pub mod imports;
 pub mod invariants;
 pub mod orchestrator;
 pub mod redactor;
+pub mod scan_job;
 pub mod skeleton;
 pub mod verifier;
 

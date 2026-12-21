@@ -1,8 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
 
-use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -12,22 +10,17 @@ use crate::core::distiller::{distill_state_files, DistilledBrief};
 use crate::core::drift::check_state_drift;
 use crate::core::graph::{build_dependency_graph, DependencyGraph};
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
-use crate::core::orchestrator::{
-    compute_token_stats, plan_micro_tasks, run_hybrid_scan, OrchestratorInput,
-};
+use crate::core::orchestrator::plan_micro_tasks;
+use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::mcp::guardrails::{
     evaluate_start_scan_guardrails, find_nearby_git_repos, validate_target_within_root,
     GuardrailDecision, GuardrailInput,
 };
 use crate::mcp::protocol::wrap_tool_json;
-use crate::providers::build_provider;
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
-use crate::reporters::fs_guard::{resolve_report_path, write_isolated_report};
-use crate::reporters::markdown::MarkdownReporter;
-use crate::reporters::model::ScanReport;
-use crate::reporters::Reporter;
+use crate::reporters::fs_guard::resolve_report_path;
 use crate::scanners::run_enabled_scanners_async;
 
 #[derive(Debug, Clone)]
@@ -164,7 +157,7 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
         return wrap_tool_json(err_json, true);
     }
 
-    let focus = parse_focus(args.focus.as_deref());
+    let focus = ScanFocus::parse_lenient(args.focus.as_deref());
     let project_id = compute_project_id(&project_root);
     let actor = resolve_actor(ctx.actor.as_deref(), &project_root, &effective.project);
     let brief = match distill_state_files(&project_root, &effective.project) {
@@ -427,13 +420,10 @@ struct BackgroundScanJob {
 
 fn spawn_background_scan(job: BackgroundScanJob) {
     tokio::spawn(async move {
-        let started = Instant::now();
         let Ok(qm) = QueueManager::open(&job.effective.db_path, job.effective.machine.queue.clone())
         else {
             return;
         };
-        let guard = job.effective.build_resource_guard();
-        let _ = qm.dequeue_next(&guard);
 
         let static_target = job
             .target_path
@@ -445,87 +435,24 @@ fn spawn_background_scan(job: BackgroundScanJob) {
                 .await
                 .all_findings();
 
-        let provider_key = &job.effective.machine.routing.scan;
-        let Some(provider_cfg) = job.effective.machine.providers.get(provider_key) else {
-            let _ = qm.mark_failed(&job.job_id, "missing_provider");
-            return;
-        };
-        let is_cloud = provider_cfg.api_key_env.is_some();
-        let Ok(provider) = build_provider(provider_key, provider_cfg) else {
-            let _ = qm.mark_failed(&job.job_id, "provider_init_failed");
-            return;
-        };
-
-        let orch = match run_hybrid_scan(
-            OrchestratorInput {
-                project_root: &job.project_root,
-                job_id: Some(&job.job_id),
-                brief: &job.brief,
-                graph: &job.graph,
-                static_findings: &static_findings,
+        let _ = execute_scan_job(
+            ScanJobSpec {
+                job_id: job.job_id,
+                project_id: job.project_id,
+                project_name: job.project_name,
+                actor: job.actor,
+                target_scope: job.target_scope,
                 focus: job.focus,
-                context_budget_tokens: job.effective.machine.budget.default_context_tokens,
-                max_output_tokens: job.effective.machine.budget.max_output_tokens,
+                ephemeral: job.ephemeral,
+                brief: job.brief,
+                graph: job.graph,
+                static_findings,
+                verify_root: Some(job.project_root.clone()),
+                report_root: job.project_root,
             },
-            provider.as_ref(),
+            &job.effective,
             Some(&qm),
         )
-        .await
-        {
-            Ok(out) => out,
-            Err(_) => {
-                let _ = qm.mark_failed(&job.job_id, "provider_error");
-                return;
-            }
-        };
-
-        let token_stats = compute_token_stats(
-            &job.brief,
-            &job.graph,
-            orch.total_prompt_tokens,
-            orch.total_completion_tokens,
-            is_cloud,
-        );
-        let report = ScanReport {
-            job_id: job.job_id.clone(),
-            project_id: job.project_id,
-            actor: job.actor,
-            project_name: job.project_name,
-            target_scope: job.target_scope,
-            model: orch.model,
-            created_at: Utc::now().to_rfc3339(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            token_stats,
-            findings: orch.findings,
-            test_cases: orch.test_cases,
-        };
-
-        let markdown = MarkdownReporter.render(&report);
-        match write_isolated_report(
-            &job.effective.reports_dir,
-            &job.project_root,
-            &report,
-            &markdown,
-            job.ephemeral,
-            job.effective.machine.queue.retention_days,
-        ) {
-            Ok(saved) => {
-                let _ = qm.record_token_usage(&job.job_id, &report.token_stats);
-                let path_str = saved.map(|s| s.markdown_path.to_string_lossy().into_owned());
-                let _ = qm.mark_completed(&job.job_id, path_str.as_deref());
-            }
-            Err(_) => {
-                let _ = qm.mark_failed(&job.job_id, "report_write_failed");
-            }
-        }
+        .await;
     });
-}
-
-fn parse_focus(raw: Option<&str>) -> ScanFocus {
-    match raw.map(str::to_ascii_lowercase).as_deref() {
-        Some("security") => ScanFocus::Security,
-        Some("test") => ScanFocus::Test,
-        Some("perf") => ScanFocus::Perf,
-        _ => ScanFocus::All,
-    }
 }

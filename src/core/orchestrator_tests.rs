@@ -246,7 +246,7 @@ async fn resumes_from_sqlite_checkpoint_and_combines_static_plus_ai() {
 
     let out = run_hybrid_scan(
         OrchestratorInput {
-            project_root: dir.path(),
+            project_root: Some(dir.path()),
             job_id: Some(&job_id),
             brief: &brief,
             graph: &graph,

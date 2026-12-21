@@ -200,3 +200,44 @@ fn migrates_legacy_jobs_table_and_aggregates_token_ledger() {
     assert_eq!(board_all.len(), 3);
     assert_eq!(board_all[0].actor, "carol");
 }
+
+#[tokio::test]
+async fn acquire_turn_enforces_strict_fifo_without_stealing() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let qm = Arc::new(QueueManager::open(&dir.path().join("fifo.db"), QueueConfig::default()).unwrap());
+    let guard = BasicConcurrencyGuard::new(1);
+
+    let j1 = qm.enqueue(&req("proj-a", "bob", "src/1.rs", 1)).unwrap();
+    let j2 = qm.enqueue(&req("proj-a", "alice", "src/2.rs", 1)).unwrap();
+    let id1 = j1.ticket().job_id.clone();
+    let id2 = j2.ticket().job_id.clone();
+
+    // Job 2 tries to acquire BEFORE job 1 -> must wait and NEVER steal job 1's slot.
+    let qm2 = Arc::clone(&qm);
+    let id2_wait = id2.clone();
+    let waiter = tokio::spawn(async move {
+        let g = BasicConcurrencyGuard::new(1);
+        qm2.acquire_turn(&id2_wait, &g, Duration::from_secs(5)).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(qm.get_job(&id2).unwrap().unwrap().status, JobStatus::Queued);
+
+    // Job 1 acquires cleanly and runs.
+    qm.acquire_turn(&id1, &guard, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(qm.get_job(&id1).unwrap().unwrap().status, JobStatus::Running);
+    assert_eq!(qm.get_job(&id2).unwrap().unwrap().status, JobStatus::Queued);
+
+    // Completing job 1 unblocks job 2.
+    qm.mark_completed(&id1, None).unwrap();
+    waiter.await.unwrap().unwrap();
+    assert_eq!(qm.get_job(&id2).unwrap().unwrap().status, JobStatus::Running);
+
+    // Server restart cleanup fails remaining active jobs.
+    let cleared = qm.fail_all_active("server_restarted").unwrap();
+    assert_eq!(cleared, 1);
+    assert_eq!(qm.get_job(&id2).unwrap().unwrap().status, JobStatus::Failed);
+}

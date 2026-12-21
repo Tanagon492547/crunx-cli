@@ -58,7 +58,8 @@ pub struct MicroTaskPlan {
 }
 
 pub struct OrchestratorInput<'a> {
-    pub project_root: &'a Path,
+    /// `None` on server-side remote jobs (client runs `verify_receipts` against local disk).
+    pub project_root: Option<&'a Path>,
     pub job_id: Option<&'a str>,
     pub brief: &'a DistilledBrief,
     pub graph: &'a DependencyGraph,
@@ -272,8 +273,11 @@ pub async fn run_hybrid_scan(
 
     let mut findings = merge_and_dedupe_findings(input.static_findings, &ai_findings);
     let mut test_cases = dedupe_test_cases(&ai_tests);
-    let verification =
-        crate::core::verifier::verify_receipts(input.project_root, &mut findings, &mut test_cases);
+    let unverified_count = if let Some(root) = input.project_root {
+        crate::core::verifier::verify_receipts(root, &mut findings, &mut test_cases).unverified_count
+    } else {
+        0
+    };
 
     Ok(OrchestratorOutput {
         model: resolved_model,
@@ -281,7 +285,7 @@ pub async fn run_hybrid_scan(
         test_cases,
         total_prompt_tokens,
         total_completion_tokens,
-        unverified_count: verification.unverified_count,
+        unverified_count,
         micro_tasks_planned: plan.len(),
         micro_tasks_executed: executed,
         resumed_from_checkpoints: resumed,

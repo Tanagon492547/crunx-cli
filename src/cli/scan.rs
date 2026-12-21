@@ -1,30 +1,30 @@
 use std::path::PathBuf;
-use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use chrono::Utc;
 use owo_colors::OwoColorize;
 use sha2::{Digest, Sha256};
 
+use crate::cli::remote;
 use crate::cli::ui::print_neofetch_summary;
 use crate::cli::{ReportFormat, ScanFocus};
 use crate::config::load_effective_for_root;
+use crate::config::machine::resolve_server_token;
 use crate::core::distiller::{distill_state_files, DistilledBrief};
 use crate::core::drift::{check_state_drift, DriftStatus};
 use crate::core::graph::{build_dependency_graph, DependencyGraph};
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
-use crate::core::orchestrator::{
-    compute_token_stats, plan_micro_tasks, run_hybrid_scan, MicroTaskPlan, OrchestratorInput,
-};
+use crate::core::orchestrator::{plan_micro_tasks, MicroTaskPlan};
+use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
+use crate::core::verifier::verify_receipts;
 use crate::identity::{compute_project_id, resolve_actor};
-use crate::providers::build_provider;
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{ensure_safe_reports_dir, write_isolated_report};
 use crate::reporters::markdown::MarkdownReporter;
-use crate::reporters::model::ScanReport;
 use crate::reporters::Reporter;
 use crate::scanners::run_enabled_scanners_async;
+use crate::server::dto::{RemoteCodeNode, SubmitJobRequest};
 
 pub struct ScanOptions {
     pub target: Option<PathBuf>,
@@ -39,7 +39,6 @@ pub struct ScanOptions {
 }
 
 pub async fn execute(opts: ScanOptions) -> Result<()> {
-    let started = Instant::now();
     let (project_root, effective) = load_effective_for_root(opts.root.clone())?;
 
     if !opts.dry_run && !opts.ephemeral {
@@ -87,7 +86,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         bail!("No supported source files matched the scan scope.");
     }
 
-    // 1. 0-Token Static & CVE Scanners First (gracefully skipped if unavailable/offline)
+    // 1. 0-Token Static & CVE Scanners First (always runs locally on client machine)
     let static_target = opts
         .target
         .as_ref()
@@ -95,16 +94,6 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .unwrap_or_else(|| project_root.clone());
     let static_batch = run_enabled_scanners_async(&static_target, &effective.project.scanners).await;
     let static_findings = static_batch.all_findings();
-
-    // 2. Resolve LLM provider via routing config
-    let provider_key = &effective.machine.routing.scan;
-    let provider_cfg = effective
-        .machine
-        .providers
-        .get(provider_key)
-        .with_context(|| format!("Routing provider '{provider_key}' not found in config.toml"))?;
-    let is_cloud = provider_cfg.api_key_env.is_some();
-    let provider = build_provider(provider_key, provider_cfg)?;
 
     let project_name = effective
         .project
@@ -118,96 +107,101 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| if opts.diff { "--diff".to_string() } else { ".".to_string() });
 
-    // 3. Register job in SQLite FIFO queue for checkpointing & Token Ledger (unless --ephemeral)
-    let queue_opt = if opts.ephemeral {
-        None
-    } else {
-        Some(QueueManager::open(
-            &effective.db_path,
-            effective.machine.queue.clone(),
-        )?)
-    };
-
-    let job_id = if let Some(ref qm) = queue_opt {
-        let outcome = qm.enqueue(&NewJobRequest {
+    // 2. Remote Mode B: transmit ONLY redacted context (no `abs_path`) to `crux serve`
+    let (report, markdown, saved) = if let Some(ref server_url) = effective.machine.server_url {
+        let token = resolve_server_token(&effective.machine.server)?;
+        let remote_req = SubmitJobRequest {
             project_id: project_id.clone(),
             actor: actor.name.clone(),
-            project_name: project_name.clone(),
-            target: target_scope.clone(),
-            total_chunks: plan.len().max(1),
-        })?;
-        let guard = effective.build_resource_guard();
-        let _ = qm.dequeue_next(&guard)?;
-        outcome.ticket().job_id.clone()
+            project_name,
+            target_scope,
+            focus: opts.focus.as_str().to_string(),
+            ephemeral: opts.ephemeral,
+            brief_content: brief.content,
+            brief_raw_tokens: brief.raw_tokens,
+            brief_tokens: brief.estimated_tokens,
+            graph_raw_code_tokens: graph.raw_code_tokens,
+            nodes: graph
+                .nodes
+                .into_iter()
+                .map(|n| RemoteCodeNode {
+                    rel_path: n.rel_path,
+                    hop: n.hop,
+                    is_skeleton: n.is_skeleton,
+                    content: n.content,
+                    estimated_tokens: n.estimated_tokens,
+                })
+                .collect(),
+            static_findings,
+        };
+
+        let mut report = remote::submit_and_wait(
+            server_url,
+            &token,
+            &remote_req,
+            effective.machine.queue.job_timeout_sec,
+            opts.quiet,
+        )
+        .await?;
+
+        // Client runs 0-Token Receipt Verifier against real local files.
+        verify_receipts(&project_root, &mut report.findings, &mut report.test_cases);
+
+        let markdown = MarkdownReporter.render(&report);
+        let saved = write_isolated_report(
+            &effective.reports_dir,
+            &project_root,
+            &report,
+            &markdown,
+            opts.ephemeral,
+            effective.machine.queue.retention_days,
+        )?;
+        (report, markdown, saved)
     } else {
-        generate_ephemeral_id(&project_id, &target_scope)
+        // 3. Local Mode: register job in SQLite FIFO queue & run shared executor
+        let queue_opt = if opts.ephemeral {
+            None
+        } else {
+            Some(QueueManager::open(
+                &effective.db_path,
+                effective.machine.queue.clone(),
+            )?)
+        };
+
+        let job_id = if let Some(ref qm) = queue_opt {
+            let outcome = qm.enqueue(&NewJobRequest {
+                project_id: project_id.clone(),
+                actor: actor.name.clone(),
+                project_name: project_name.clone(),
+                target: target_scope.clone(),
+                total_chunks: plan.len().max(1),
+            })?;
+            outcome.ticket().job_id.clone()
+        } else {
+            generate_ephemeral_id(&project_id, &target_scope)
+        };
+
+        let out = execute_scan_job(
+            ScanJobSpec {
+                job_id,
+                project_id,
+                project_name,
+                actor: actor.name,
+                target_scope,
+                focus: opts.focus,
+                ephemeral: opts.ephemeral,
+                brief,
+                graph,
+                static_findings,
+                verify_root: Some(project_root.clone()),
+                report_root: project_root,
+            },
+            &effective,
+            queue_opt.as_ref(),
+        )
+        .await?;
+        (out.report, out.markdown, out.saved)
     };
-
-    // 4. Execute Hybrid Micro-Tasking Orchestrator + 0-Token Receipt Verifier
-    let orch_res = run_hybrid_scan(
-        OrchestratorInput {
-            project_root: &project_root,
-            job_id: Some(&job_id),
-            brief: &brief,
-            graph: &graph,
-            static_findings: &static_findings,
-            focus: opts.focus,
-            context_budget_tokens: budget,
-            max_output_tokens: effective.machine.budget.max_output_tokens,
-        },
-        provider.as_ref(),
-        queue_opt.as_ref(),
-    )
-    .await;
-
-    let orch = match orch_res {
-        Ok(out) => out,
-        Err(err) => {
-            if let Some(ref qm) = queue_opt {
-                let _ = qm.mark_failed(&job_id, "provider_error");
-            }
-            return Err(err);
-        }
-    };
-
-    let token_stats = compute_token_stats(
-        &brief,
-        &graph,
-        orch.total_prompt_tokens,
-        orch.total_completion_tokens,
-        is_cloud,
-    );
-    let report = ScanReport {
-        job_id: job_id.clone(),
-        project_id,
-        actor: actor.name,
-        project_name,
-        target_scope,
-        model: orch.model,
-        created_at: Utc::now().to_rfc3339(),
-        duration_ms: started.elapsed().as_millis() as u64,
-        token_stats,
-        findings: orch.findings,
-        test_cases: orch.test_cases,
-    };
-
-    let markdown = MarkdownReporter.render(&report);
-    let saved = write_isolated_report(
-        &effective.reports_dir,
-        &project_root,
-        &report,
-        &markdown,
-        opts.ephemeral,
-        effective.machine.queue.retention_days,
-    )?;
-
-    if let Some(ref qm) = queue_opt {
-        let _ = qm.record_token_usage(&job_id, &report.token_stats);
-        let saved_str = saved
-            .as_ref()
-            .map(|s| s.markdown_path.to_string_lossy().into_owned());
-        qm.mark_completed(&job_id, saved_str.as_deref())?;
-    }
 
     if opts.ephemeral && opts.quiet {
         print!("{markdown}");

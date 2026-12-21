@@ -9,3 +9,4 @@ pub mod providers;
 pub mod queue;
 pub mod reporters;
 pub mod scanners;
+pub mod server;
