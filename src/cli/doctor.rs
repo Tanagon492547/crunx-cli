@@ -9,6 +9,7 @@ use reqwest::Client;
 use crate::config::load_effective_for_root;
 use crate::config::machine::{ProviderConfig, ProviderType};
 use crate::hardware::scanner::scan_hardware_default;
+use crate::hardware::{ollama_parallel_advisory, PreflightDecision, ResourceGuard};
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::providers::routing::{resolve_route, RoutingRole};
 use crate::queue::QueueManager;
@@ -69,6 +70,36 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
             bail!("crux doctor detected critical configuration failure.");
         }
     };
+
+    // 2b. Live Dynamic Pre-Flight ResourceGuard + Multi-Worker Ollama Advisory
+    let guard = effective.build_resource_guard();
+    let snap = guard.current_snapshot();
+    let vram_live = match (snap.vram_free_mb, snap.vram_total_mb) {
+        (Some(free), Some(total)) => format!(", {free}/{total} MB VRAM free"),
+        _ => String::new(),
+    };
+    match guard.check_preflight(0) {
+        PreflightDecision::Allow => checks.push(CheckItem {
+            category: "Pre-Flight",
+            level: Level::Pass,
+            detail: format!(
+                "{}/{} MB RAM free{vram_live} (cap = {})",
+                snap.available_ram_mb, snap.total_ram_mb, guard.max_concurrency()
+            ),
+        }),
+        PreflightDecision::Defer { reason } => checks.push(CheckItem {
+            category: "Pre-Flight",
+            level: Level::Warn,
+            detail: format!("{reason} ({}/{} MB RAM free{vram_live})", snap.available_ram_mb, snap.total_ram_mb),
+        }),
+    }
+    if let Some(msg) = ollama_parallel_advisory(effective.resolved_concurrency, &effective.machine) {
+        checks.push(CheckItem {
+            category: "Multi-Worker",
+            level: Level::Warn,
+            detail: msg,
+        });
+    }
 
     let project_id = compute_project_id(&project_root);
     let actor = resolve_actor(None, &project_root, &effective.project);

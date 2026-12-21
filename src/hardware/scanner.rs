@@ -3,8 +3,8 @@ use std::process::Command;
 use sysinfo::System;
 
 use super::{
-    compute_recommended_concurrency, HardwareProfile, DEFAULT_RAM_HEADROOM_PERCENT,
-    DEFAULT_VRAM_HEADROOM_MB,
+    compute_recommended_concurrency, HardwareProfile, ResourceSnapshot,
+    DEFAULT_RAM_HEADROOM_PERCENT, DEFAULT_VRAM_HEADROOM_MB,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,21 @@ pub fn scan_hardware(vram_headroom_mb: u64, ram_headroom_percent: u8) -> Hardwar
 
 pub fn scan_hardware_default() -> HardwareProfile {
     scan_hardware(DEFAULT_VRAM_HEADROOM_MB, DEFAULT_RAM_HEADROOM_PERCENT)
+}
+
+/// Lightweight live resource probe used by `DynamicResourceGuard` before dequeuing jobs.
+pub fn probe_live_resources() -> ResourceSnapshot {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let total_ram_mb = bytes_to_mb(sys.total_memory());
+    let available_ram_mb = bytes_to_mb(sys.available_memory());
+    let gpu = detect_nvidia_gpu();
+    ResourceSnapshot {
+        total_ram_mb,
+        available_ram_mb,
+        vram_total_mb: gpu.as_ref().map(|g| g.vram_total_mb),
+        vram_free_mb: gpu.as_ref().map(|g| g.vram_free_mb),
+    }
 }
 
 fn bytes_to_mb(bytes: u64) -> u64 {

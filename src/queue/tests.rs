@@ -241,3 +241,82 @@ async fn acquire_turn_enforces_strict_fifo_without_stealing() {
     assert_eq!(cleared, 1);
     assert_eq!(qm.get_job(&id2).unwrap().unwrap().status, JobStatus::Failed);
 }
+
+#[tokio::test]
+async fn multi_worker_allows_parallel_slots_and_respects_dynamic_backpressure() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::hardware::{DynamicResourceGuard, ResourceSnapshot};
+
+    let dir = tempdir().unwrap();
+    let qm = Arc::new(
+        QueueManager::open(&dir.path().join("multi.db"), QueueConfig::default()).unwrap(),
+    );
+    let vram_free = Arc::new(AtomicU64::new(400));
+    let build_guard = |vram: Arc<AtomicU64>| {
+        Arc::new(DynamicResourceGuard::with_probe(
+            2,
+            768,
+            20,
+            Duration::ZERO,
+            Arc::new(move || ResourceSnapshot {
+                total_ram_mb: 32_768,
+                available_ram_mb: 20_000,
+                vram_total_mb: Some(4_096),
+                vram_free_mb: Some(vram.load(Ordering::Relaxed)),
+            }),
+        ))
+    };
+
+    let j1 = qm.enqueue(&req("proj-a", "alice", "src/1.rs", 1)).unwrap();
+    let j2 = qm.enqueue(&req("proj-a", "bob", "src/2.rs", 1)).unwrap();
+    let j3 = qm.enqueue(&req("proj-a", "carol", "src/3.rs", 1)).unwrap();
+    let id1 = j1.ticket().job_id.clone();
+    let id2 = j2.ticket().job_id.clone();
+    let id3 = j3.ticket().job_id.clone();
+
+    // Slot 0 acquires immediately even with 400 MB free VRAM (anti-deadlock).
+    let g1 = build_guard(Arc::clone(&vram_free));
+    qm.acquire_turn(&id1, g1.as_ref(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(qm.get_job(&id1).unwrap().unwrap().status, JobStatus::Running);
+
+    // Slot 1 is deferred with `waiting_resources` while free VRAM (400 MB) < headroom (768 MB).
+    let qm2 = Arc::clone(&qm);
+    let id2_bg = id2.clone();
+    let g2 = build_guard(Arc::clone(&vram_free));
+    let w2 = tokio::spawn(async move {
+        qm2.acquire_turn(&id2_bg, g2.as_ref(), Duration::from_secs(5))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let j2_waiting = qm.get_job(&id2).unwrap().unwrap();
+    assert_eq!(j2_waiting.status, JobStatus::Queued);
+    assert_eq!(j2_waiting.current_step, "waiting_resources");
+
+    // Raising free VRAM unblocks worker 2 so BOTH J1 and J2 run in parallel.
+    vram_free.store(4_096, Ordering::Relaxed);
+    w2.await.unwrap().unwrap();
+    assert_eq!(qm.get_job(&id1).unwrap().unwrap().status, JobStatus::Running);
+    assert_eq!(qm.get_job(&id2).unwrap().unwrap().status, JobStatus::Running);
+
+    // Worker 3 waits while max_concurrency (2) is saturated, then claims after J1 completes.
+    let qm3 = Arc::clone(&qm);
+    let id3_bg = id3.clone();
+    let g3 = build_guard(Arc::clone(&vram_free));
+    let w3 = tokio::spawn(async move {
+        qm3.acquire_turn(&id3_bg, g3.as_ref(), Duration::from_secs(5))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(qm.get_job(&id3).unwrap().unwrap().status, JobStatus::Queued);
+
+    qm.mark_completed(&id1, None).unwrap();
+    w3.await.unwrap().unwrap();
+    assert_eq!(qm.get_job(&id3).unwrap().unwrap().status, JobStatus::Running);
+}

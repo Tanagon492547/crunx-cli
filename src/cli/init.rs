@@ -3,6 +3,7 @@ use owo_colors::OwoColorize;
 
 use crate::config::machine::{ConcurrencySetting, MachineConfig};
 use crate::config::{default_machine_config_path, save_machine_config};
+use crate::hardware::ollama_parallel_advisory;
 use crate::hardware::scanner::scan_hardware_default;
 
 pub fn execute(force: bool, quiet: bool) -> Result<()> {
@@ -33,6 +34,9 @@ pub fn execute(force: bool, quiet: bool) -> Result<()> {
             "  Queue Cap : {} (auto-recommended concurrency)",
             profile.recommended_concurrency.to_string().bold().green()
         );
+        if let Some(msg) = ollama_parallel_advisory(profile.recommended_concurrency, &cfg) {
+            println!("  {} {}", "Advisory  :".yellow().bold(), msg);
+        }
         println!("  Config    : {}", config_path.display());
     }
 

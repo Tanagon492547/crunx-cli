@@ -15,7 +15,8 @@ use tokio::net::TcpListener;
 
 use crate::config::machine::resolve_server_token;
 use crate::config::{default_machine_config_path, load_machine_config, merge_configs, project::ProjectConfig};
-use crate::hardware::scanner::scan_hardware_default;
+use crate::hardware::ollama_parallel_advisory;
+use crate::hardware::scanner::scan_hardware;
 use crate::queue::QueueManager;
 use auth::RateLimiter;
 use routes::ServerState;
@@ -34,7 +35,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
 pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Result<()> {
     let machine_cfg = load_machine_config(&default_machine_config_path()?)?;
-    let hw = scan_hardware_default();
+    let hw = scan_hardware(
+        machine_cfg.hardware.vram_headroom_mb,
+        machine_cfg.hardware.ram_headroom_percent,
+    );
     let effective = merge_configs(machine_cfg, ProjectConfig::default(), &hw)?;
 
     // D6: Always require Bearer token from environment variable even on loopback.
@@ -59,6 +63,8 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
     let rate_limiter = Arc::new(RateLimiter::new(
         effective.machine.server.rate_limit_per_minute,
     ));
+    let resolved_concurrency = effective.resolved_concurrency;
+    let parallel_advisory = ollama_parallel_advisory(resolved_concurrency, &effective.machine);
     let state = Arc::new(ServerState {
         expected_token,
         effective,
@@ -76,8 +82,11 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
 
     if !quiet {
         eprintln!(
-            "[crux serve] Listening on http://{bind_addr} (ephemeral={ephemeral}, auth=Bearer required)"
+            "[crux serve] Listening on http://{bind_addr} (ephemeral={ephemeral}, concurrency={resolved_concurrency}, auth=Bearer required)"
         );
+        if let Some(msg) = parallel_advisory {
+            eprintln!("[crux serve] ADVISORY: {msg}");
+        }
     }
 
     axum::serve(listener, app)

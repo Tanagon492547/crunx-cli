@@ -1,4 +1,7 @@
+pub mod guard;
 pub mod scanner;
+
+pub use guard::{ollama_parallel_advisory, DynamicResourceGuard, PreflightDecision, ResourceSnapshot};
 
 pub const DEFAULT_VRAM_HEADROOM_MB: u64 = 768;
 pub const DEFAULT_RAM_HEADROOM_PERCENT: u8 = 20;
@@ -24,6 +27,18 @@ pub struct HardwareProfile {
 pub trait ResourceGuard: Send + Sync {
     fn max_concurrency(&self) -> usize;
     fn can_accept(&self, running_jobs: usize) -> bool;
+    fn check_preflight(&self, running_jobs: usize) -> PreflightDecision {
+        if self.can_accept(running_jobs) {
+            PreflightDecision::Allow
+        } else {
+            PreflightDecision::Defer {
+                reason: format!(
+                    "Concurrency cap reached ({running_jobs}/{})",
+                    self.max_concurrency()
+                ),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

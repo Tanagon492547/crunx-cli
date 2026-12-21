@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 
-use crate::hardware::ResourceGuard;
+use crate::hardware::{PreflightDecision, ResourceGuard};
 use crate::queue::model::{JobRecord, JobStatus};
 use crate::queue::store::row_to_job;
 use crate::queue::QueueManager;
@@ -21,7 +21,8 @@ impl QueueManager {
             [],
             |r| r.get(0),
         )?;
-        if !guard.can_accept(running.max(0) as usize) {
+        // Run pre-flight resource checks OUTSIDE the SQLite lock.
+        if !guard.check_preflight(running.max(0) as usize).is_allowed() {
             return Ok(None);
         }
 
@@ -55,7 +56,7 @@ impl QueueManager {
     }
 
     /// Waits strictly until **this specific `job_id`** reaches the head of the FIFO queue
-    /// and `guard.can_accept(running)` holds, then atomically transitions it to `running`
+    /// and live pre-flight resource checks pass, then atomically transitions it to `running`
     /// inside a `BEGIN IMMEDIATE` transaction so concurrent workers never steal another job's slot.
     pub async fn acquire_turn(
         &self,
@@ -69,22 +70,94 @@ impl QueueManager {
             let _ = self.reclaim_timed_out_jobs();
             let _ = self.reclaim_stale_queued_jobs();
 
-            let outcome = self.try_claim_turn(job_id, guard)?;
-            match outcome {
-                TurnOutcome::Claimed => return Ok(()),
-                TurnOutcome::Aborted(reason) => bail!("{reason}"),
-                TurnOutcome::Waiting => {
-                    if Instant::now() >= deadline {
-                        let _ = self.mark_failed(job_id, "queue_wait_timeout");
-                        bail!("Job '{job_id}' timed out waiting for its turn in the FIFO queue");
+            match self.peek_turn_state(job_id)? {
+                PeekState::AlreadyRunning => return Ok(()),
+                PeekState::Aborted(reason) => bail!("{reason}"),
+                PeekState::HeadReady { running } => {
+                    // Run dynamic RAM/VRAM pre-flight OUTSIDE SQLite locks.
+                    match guard.check_preflight(running) {
+                        PreflightDecision::Allow => {
+                            match self.try_claim_turn_atomic(job_id, guard.max_concurrency())? {
+                                TurnOutcome::Claimed => return Ok(()),
+                                TurnOutcome::Aborted(reason) => bail!("{reason}"),
+                                TurnOutcome::Waiting => {}
+                            }
+                        }
+                        PreflightDecision::Defer { reason } => {
+                            let _ = self.set_waiting_resources_step(job_id);
+                            tracing::debug!(job_id = %job_id, reason = %reason, "Pre-flight guard deferred job");
+                        }
                     }
-                    tokio::time::sleep(TURN_POLL_INTERVAL).await;
                 }
+                PeekState::NotHead => {}
             }
+
+            if Instant::now() >= deadline {
+                let _ = self.mark_failed(job_id, "queue_wait_timeout");
+                bail!("Job '{job_id}' timed out waiting for its turn in the FIFO queue");
+            }
+            tokio::time::sleep(TURN_POLL_INTERVAL).await;
         }
     }
 
-    fn try_claim_turn(&self, job_id: &str, guard: &dyn ResourceGuard) -> Result<TurnOutcome> {
+    fn peek_turn_state(&self, job_id: &str) -> Result<PeekState> {
+        let conn = self.lock_conn();
+        let status_opt: Option<String> = conn
+            .query_row(
+                "SELECT status FROM jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(status) = status_opt else {
+            return Ok(PeekState::Aborted(format!("Job '{job_id}' not found in queue")));
+        };
+        match status.as_str() {
+            "running" => return Ok(PeekState::AlreadyRunning),
+            "cancelled" | "failed" | "completed" => {
+                return Ok(PeekState::Aborted(format!(
+                    "Job '{job_id}' is already '{status}' while waiting in queue"
+                )));
+            }
+            _ => {}
+        }
+
+        let head_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE status = 'queued'
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if head_id.as_deref() != Some(job_id) {
+            return Ok(PeekState::NotHead);
+        }
+
+        let running: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status = 'running'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(PeekState::HeadReady {
+            running: running.max(0) as usize,
+        })
+    }
+
+    fn set_waiting_resources_step(&self, job_id: &str) -> Result<()> {
+        self.lock_conn().execute(
+            "UPDATE jobs
+             SET current_step = 'waiting_resources'
+             WHERE id = ?1 AND status = 'queued' AND current_step != 'waiting_resources'",
+            params![job_id],
+        )?;
+        Ok(())
+    }
+
+    fn try_claim_turn_atomic(&self, job_id: &str, max_concurrency: usize) -> Result<TurnOutcome> {
         let conn = self.lock_conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
 
@@ -115,7 +188,7 @@ impl QueueManager {
                 [],
                 |r| r.get(0),
             )?;
-            if !guard.can_accept(running.max(0) as usize) {
+            if running.max(0) as usize >= max_concurrency {
                 return Ok(TurnOutcome::Waiting);
             }
 
@@ -250,6 +323,13 @@ impl QueueManager {
         )?;
         Ok(affected)
     }
+}
+
+enum PeekState {
+    AlreadyRunning,
+    NotHead,
+    HeadReady { running: usize },
+    Aborted(String),
 }
 
 enum TurnOutcome {

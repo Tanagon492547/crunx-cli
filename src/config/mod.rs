@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use directories::BaseDirs;
 
 use crate::fs_perm::{enforce_owner_only_dir, enforce_owner_only_file};
-use crate::hardware::{BasicConcurrencyGuard, HardwareProfile};
+use crate::hardware::{DynamicResourceGuard, HardwareProfile};
 use machine::{ConcurrencySetting, MachineConfig};
 use project::ProjectConfig;
 
@@ -24,8 +24,12 @@ pub struct EffectiveConfig {
 }
 
 impl EffectiveConfig {
-    pub fn build_resource_guard(&self) -> BasicConcurrencyGuard {
-        BasicConcurrencyGuard::new(self.resolved_concurrency)
+    pub fn build_resource_guard(&self) -> DynamicResourceGuard {
+        DynamicResourceGuard::new(
+            self.resolved_concurrency,
+            self.machine.hardware.vram_headroom_mb,
+            self.machine.hardware.ram_headroom_percent,
+        )
     }
 }
 
@@ -114,7 +118,10 @@ pub fn load_effective_for_root(root: Option<PathBuf>) -> Result<(PathBuf, Effect
     };
     let machine_cfg = load_machine_config(&default_machine_config_path()?)?;
     let project_cfg = load_project_config(&project_root)?;
-    let hw = crate::hardware::scanner::scan_hardware_default();
+    let hw = crate::hardware::scanner::scan_hardware(
+        machine_cfg.hardware.vram_headroom_mb,
+        machine_cfg.hardware.ram_headroom_percent,
+    );
     let effective = merge_configs(machine_cfg, project_cfg, &hw)?;
     Ok((project_root, effective))
 }
