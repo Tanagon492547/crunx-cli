@@ -89,6 +89,26 @@ pub fn compute_recommended_concurrency(
     raw_slots.clamp(1, MAX_AUTO_CONCURRENCY)
 }
 
+/// Auto-tunes RAM headroom percentage based on total system RAM so 32GB+ machines
+/// don't over-reserve ~6.5GB unnecessarily when running WSL + Ollama + browsers together.
+pub fn compute_recommended_ram_headroom_percent(total_ram_mb: u64) -> u8 {
+    if total_ram_mb >= 24_576 {
+        12
+    } else {
+        DEFAULT_RAM_HEADROOM_PERCENT
+    }
+}
+
+/// Auto-tunes per-chunk timeout for local OpenAI-compatible LLMs based on detected VRAM.
+/// Small GPUs (<=6GB) or CPU-only machines frequently offload layers to RAM and need more time.
+pub fn compute_recommended_local_timeout_sec(vram_total_mb: Option<u64>) -> u64 {
+    match vram_total_mb {
+        Some(v) if v >= 20_480 => 180,
+        Some(v) if v >= 8_192 => 300,
+        _ => 600,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +169,17 @@ mod tests {
         assert!(guard.can_accept(0));
         assert!(guard.can_accept(1));
         assert!(!guard.can_accept(2));
+    }
+
+    #[test]
+    fn auto_tunes_ram_headroom_and_local_timeout_by_specs() {
+        assert_eq!(compute_recommended_ram_headroom_percent(16_384), 20);
+        assert_eq!(compute_recommended_ram_headroom_percent(24_576), 12);
+        assert_eq!(compute_recommended_ram_headroom_percent(32_768), 12);
+
+        assert_eq!(compute_recommended_local_timeout_sec(None), 600);
+        assert_eq!(compute_recommended_local_timeout_sec(Some(4_096)), 600);
+        assert_eq!(compute_recommended_local_timeout_sec(Some(12_288)), 300);
+        assert_eq!(compute_recommended_local_timeout_sec(Some(24_576)), 180);
     }
 }

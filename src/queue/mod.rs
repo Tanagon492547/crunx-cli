@@ -135,6 +135,14 @@ impl QueueManager {
         Ok(())
     }
 
+    pub fn set_current_step(&self, job_id: &str, step_label: &str) -> Result<()> {
+        self.lock_conn().execute(
+            "UPDATE jobs SET current_step = ?1 WHERE id = ?2 AND status = 'running'",
+            params![step_label, job_id],
+        )?;
+        Ok(())
+    }
+
     pub fn load_checkpoints(&self, job_id: &str) -> Result<Vec<CheckpointRecord>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(

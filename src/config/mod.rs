@@ -256,7 +256,8 @@ api_key_env = "sk-live-123456"
         let project_root = dir.path().join("repo");
         fs::create_dir_all(&project_root).unwrap();
 
-        let machine_cfg = MachineConfig::default();
+        let mut machine_cfg = MachineConfig::default();
+        machine_cfg.hardware.ram_headroom_percent = 0;
         save_machine_config(&machine_path, &machine_cfg, false).unwrap();
 
         // Refuses overwrite without --force

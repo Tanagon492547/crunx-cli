@@ -243,34 +243,15 @@ pub async fn run_hybrid_scan(
             temperature: 0.1,
         };
 
-        let resp = if let Some(cb) = input.on_progress {
-            let chunk_label = format!(
-                "Scanning chunk {}/{} [{}]",
-                task.chunk_index + 1,
-                plan.len(),
-                task.kind.label()
-            );
-            cb(&format!("{chunk_label} via {}...", provider.model()));
-            let started = std::time::Instant::now();
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
-            ticker.tick().await; // consume immediate first tick
-            let call = provider.complete(&req);
-            tokio::pin!(call);
-            loop {
-                tokio::select! {
-                    res = &mut call => break res?,
-                    _ = ticker.tick() => {
-                        cb(&format!("{chunk_label}... ({}s elapsed)", started.elapsed().as_secs()));
-                    }
-                }
-            }
-        } else {
-            provider.complete(&req).await?
-        };
-        executed += 1;
-        resolved_model = resp.model;
-        total_prompt_tokens += resp.prompt_tokens.unwrap_or(task.estimated_tokens);
-        total_completion_tokens += resp.completion_tokens.unwrap_or(0);
+        let chunk_label = format!(
+            "running {} ({}/{})",
+            task.kind.label(),
+            task.chunk_index + 1,
+            plan.len()
+        );
+        if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
+            let _ = qm.set_current_step(job_id, &chunk_label);
+        }
 
         let default_file = task
             .node_indices
@@ -278,6 +259,63 @@ pub async fn run_hybrid_scan(
             .and_then(|&i| input.graph.nodes.get(i))
             .map(|n| n.rel_path.as_str())
             .unwrap_or("unknown");
+
+        let progress_label = format!(
+            "Scanning chunk {}/{} [{}]",
+            task.chunk_index + 1,
+            plan.len(),
+            task.kind.label()
+        );
+        let resp = match complete_with_retry(provider, &req, input.on_progress, &progress_label).await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if executed + resumed > 0 {
+                    let err_kind = crate::cli::hints::classify_provider_error(&err);
+                    if let Some(cb) = input.on_progress {
+                        cb(&format!(
+                            "{progress_label} skipped after retry ({err_kind}) — preserving partial report..."
+                        ));
+                    }
+                    let skip_finding = Finding {
+                        id: "CRUX-SKIP".to_string(),
+                        severity: crate::reporters::model::Severity::P3,
+                        source: FindingSource::Static,
+                        category: FindingCategory::Bug,
+                        file: default_file.to_string(),
+                        line: None,
+                        title: format!(
+                            "Chunk {}/{} [{}] skipped after retry",
+                            task.chunk_index + 1,
+                            plan.len(),
+                            task.kind.label()
+                        ),
+                        description: format!(
+                            "Provider error ({err_kind}): partial results preserved from completed chunks."
+                        ),
+                        fix_suggestion: "Increase timeout_sec in ~/.crux/config.toml, use --focus security, or narrow target scope.".to_string(),
+                        evidence: None,
+                    };
+                    if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
+                        let empty = serde_json::to_string(&LlmScanPayload::default())?;
+                        let step = format!(
+                            "skipped {} ({}/{})",
+                            task.kind.label(),
+                            task.chunk_index + 1,
+                            plan.len()
+                        );
+                        qm.save_checkpoint(job_id, task.chunk_index, &empty, &step)?;
+                    }
+                    ai_findings.push(skip_finding);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        executed += 1;
+        resolved_model = resp.model;
+        total_prompt_tokens += resp.prompt_tokens.unwrap_or(task.estimated_tokens);
+        total_completion_tokens += resp.completion_tokens.unwrap_or(0);
 
         let parsed = parse_llm_scan_payload(&resp.content, default_file);
         if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
@@ -318,6 +356,52 @@ pub async fn run_hybrid_scan(
         resumed_from_checkpoints: resumed,
         invariants_count: invariants.len(),
     })
+}
+
+async fn complete_with_retry(
+    provider: &dyn LlmProvider,
+    req: &LlmRequest,
+    on_progress: Option<&(dyn Fn(&str) + Send + Sync)>,
+    chunk_label: &str,
+) -> Result<crate::providers::LlmResponse> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=2 {
+        if let Some(cb) = on_progress {
+            if attempt == 1 {
+                cb(&format!("{chunk_label} via {}...", provider.model()));
+            } else {
+                cb(&format!("{chunk_label} retrying (attempt {attempt}/2)..."));
+            }
+        }
+        let call_res = if let Some(cb) = on_progress {
+            let started = std::time::Instant::now();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.tick().await;
+            let call = provider.complete(req);
+            tokio::pin!(call);
+            loop {
+                tokio::select! {
+                    res = &mut call => break res,
+                    _ = ticker.tick() => {
+                        cb(&format!("{chunk_label}... ({}s elapsed)", started.elapsed().as_secs()));
+                    }
+                }
+            }
+        } else {
+            provider.complete(req).await
+        };
+
+        match call_res {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt == 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Provider call failed without error details")))
 }
 
 fn pack_nodes_into_chunks(nodes: &[GraphNode], code_budget: usize) -> Vec<Vec<usize>> {

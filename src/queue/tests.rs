@@ -296,7 +296,11 @@ async fn multi_worker_allows_parallel_slots_and_respects_dynamic_backpressure() 
     tokio::time::sleep(Duration::from_millis(250)).await;
     let j2_waiting = qm.get_job(&id2).unwrap().unwrap();
     assert_eq!(j2_waiting.status, JobStatus::Queued);
-    assert_eq!(j2_waiting.current_step, "waiting_resources");
+    assert!(
+        j2_waiting.current_step.starts_with("waiting_resources"),
+        "unexpected step: {}",
+        j2_waiting.current_step
+    );
 
     // Raising free VRAM unblocks worker 2 so BOTH J1 and J2 run in parallel.
     vram_free.store(4_096, Ordering::Relaxed);
@@ -319,4 +323,37 @@ async fn multi_worker_allows_parallel_slots_and_respects_dynamic_backpressure() 
     qm.mark_completed(&id1, None).unwrap();
     w3.await.unwrap().unwrap();
     assert_eq!(qm.get_job(&id3).unwrap().unwrap().status, JobStatus::Running);
+}
+
+#[test]
+fn reclaim_timed_out_jobs_preserves_active_job_with_recent_checkpoint() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("queue.db");
+    let mut cfg = QueueConfig::default();
+    cfg.job_timeout_sec = 60;
+    let qm = QueueManager::open(&db, cfg).unwrap();
+
+    let active = qm.enqueue(&req("proj-a", "alice", "src/active.rs", 5)).unwrap();
+    let stale = qm.enqueue(&req("proj-a", "bob", "src/stale.rs", 5)).unwrap();
+    let active_id = active.ticket().job_id.clone();
+    let stale_id = stale.ticket().job_id.clone();
+
+    let old_ms = chrono::Utc::now().timestamp_millis() - 120_000;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE jobs SET status = 'running', started_at = ?1 WHERE id IN (?2, ?3)",
+            rusqlite::params![old_ms, active_id, stale_id],
+        )
+        .unwrap();
+    }
+
+    // Active job just finished a chunk checkpoint -> MUST NOT be reclaimed.
+    qm.save_checkpoint(&active_id, 0, r#"{"findings":[],"test_cases":[]}"#, "security (1/5)")
+        .unwrap();
+
+    let reclaimed = qm.reclaim_timed_out_jobs().unwrap();
+    assert_eq!(reclaimed, 1);
+    assert_eq!(qm.get_job(&active_id).unwrap().unwrap().status, JobStatus::Running);
+    assert_eq!(qm.get_job(&stale_id).unwrap().unwrap().status, JobStatus::Failed);
 }

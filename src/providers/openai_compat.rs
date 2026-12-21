@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::machine::ProviderConfig;
 use crate::providers::{resolve_api_key, BoxFuture, LlmProvider, LlmRequest, LlmResponse};
 
-const DEFAULT_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_TIMEOUT_SECS: u64 = 600;
 
 pub struct OpenAiCompatProvider {
     name: String,
@@ -61,8 +61,9 @@ impl OpenAiCompatProvider {
             .clone()
             .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
         let api_key = resolve_api_key(cfg)?;
+        let timeout_sec = cfg.timeout_sec.unwrap_or(DEFAULT_TIMEOUT_SECS).max(10);
         let client = Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(timeout_sec))
             .build()
             .context("Failed to initialize HTTP client")?;
 
@@ -182,6 +183,7 @@ mod tests {
             base_url: Some(format!("http://{addr}/v1")),
             model: "mock-local:7b".to_string(),
             api_key_env: None,
+            timeout_sec: None,
             api_key: None,
         };
 

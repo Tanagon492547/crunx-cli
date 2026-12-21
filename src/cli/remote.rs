@@ -63,17 +63,20 @@ pub async fn submit_and_wait(
     }
 
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(timeout_sec.max(30));
+    let inactivity_limit = Duration::from_secs(timeout_sec.max(30));
+    let mut last_progress = Instant::now();
+    let mut last_status_kind = String::new();
+    let mut last_completed_chunks = 0usize;
     let poll_url = format!("{base}/api/jobs/{}", ticket.job_id);
     let mut last_state = String::new();
     let mut last_heartbeat = Instant::now();
 
     loop {
-        if Instant::now() >= deadline {
+        if last_progress.elapsed() >= inactivity_limit {
             bail!(
-                "Timed out waiting for remote job '{}' after {}s",
+                "Timed out waiting for remote job '{}' (no progress for {}s)",
                 ticket.job_id,
-                timeout_sec
+                inactivity_limit.as_secs()
             );
         }
 
@@ -93,7 +96,7 @@ pub async fn submit_and_wait(
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(5)
                 .clamp(1, 60);
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = inactivity_limit.saturating_sub(last_progress.elapsed());
             if remaining.is_zero() {
                 continue;
             }
@@ -114,6 +117,12 @@ pub async fn submit_and_wait(
             .json()
             .await
             .context("Failed to parse remote job status")?;
+
+        if state.status != last_status_kind || state.completed_chunks > last_completed_chunks {
+            last_status_kind = state.status.clone();
+            last_completed_chunks = state.completed_chunks;
+            last_progress = Instant::now();
+        }
 
         match state.status.as_str() {
             "completed" => {

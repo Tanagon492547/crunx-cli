@@ -10,7 +10,7 @@ use crate::config::project::ProjectConfig;
 use crate::core::estimate_tokens;
 use crate::core::imports::resolve_local_imports;
 use crate::core::redactor::Redactor;
-use crate::core::skeleton::{extract_skeleton, SupportedLanguage};
+use crate::core::skeleton::extract_skeleton;
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 
@@ -160,7 +160,7 @@ fn discover_hop0_files(
 
     for entry in walker.flatten() {
         let path = entry.path();
-        if !path.is_file() || SupportedLanguage::from_path(path).is_none() {
+        if !path.is_file() || !crate::core::skeleton::is_scannable_source_file(path) {
             continue;
         }
         if let Ok(canon) = fs::canonicalize(path) {

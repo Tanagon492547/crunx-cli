@@ -59,6 +59,11 @@ impl Default for GraphSection {
                 "**/vendor/**".to_string(),
                 "**/*.min.js".to_string(),
                 "**/*.min.css".to_string(),
+                "**/*.gen.ts".to_string(),
+                "**/*.gen.js".to_string(),
+                "**/*.generated.ts".to_string(),
+                "**/*.generated.js".to_string(),
+                "**/*.d.ts".to_string(),
                 "**/*.spec.ts".to_string(),
             ],
         }

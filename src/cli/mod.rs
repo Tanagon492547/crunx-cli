@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod doctor;
+pub mod hints;
 pub mod init;
 pub mod queue;
 pub mod remote;
@@ -20,6 +21,7 @@ Quick Start:
   Standalone (1 PC) : crux init  ->  crux scan --diff
   Host Server       : crux init  ->  crux serve --host 0.0.0.0 --ephemeral
   Client PC         : crux login http://<HOST_IP>:4815  ->  crux scan --diff
+  Upgraded GPU/RAM? : crux init --rescan-hardware
 
 Need help? Run `crux doctor` to check your setup, or `crux help <command>` for details.";
 
@@ -93,6 +95,10 @@ pub enum Commands {
         /// Regenerate ~/.crux/server.token (invalidates old Host passphrase)
         #[arg(long)]
         rotate_token: bool,
+
+        /// Rescan CPU/RAM/GPU and update only hardware-tuned defaults (keeps models, routing & Host key)
+        #[arg(long)]
+        rescan_hardware: bool,
     },
 
     /// Log in to a remote CRUX Host server and save a session token automatically
@@ -222,7 +228,8 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Init {
             force,
             rotate_token,
-        } => init::execute(force, rotate_token, cli.quiet)?,
+            rescan_hardware,
+        } => init::execute(force, rotate_token, rescan_hardware, cli.quiet)?,
         Commands::Login {
             server_url,
             passphrase,
@@ -311,7 +318,7 @@ mod tests {
     #[test]
     fn parses_all_twelve_subcommands_and_help_cheat_sheet() {
         let cases: &[&[&str]] = &[
-            &["crux", "init", "--force", "--rotate-token"],
+            &["crux", "init", "--force", "--rotate-token", "--rescan-hardware"],
             &["crux", "login", "http://127.0.0.1:4815"],
             &["crux", "logout"],
             &["crux", "doctor"],
@@ -334,6 +341,7 @@ mod tests {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Quick Start"));
         assert!(help.contains("crux login"));
+        assert!(help.contains("--rescan-hardware"));
     }
 
     #[test]

@@ -54,7 +54,7 @@ impl Default for QueueConfig {
             db_path: PathBuf::from("~/.crux/queue.db"),
             reports_dir: PathBuf::from("~/.crux/reports"),
             retention_days: 7,
-            max_chunks_per_job: 15,
+            max_chunks_per_job: 30,
             job_timeout_sec: 900,
             show_actor_names: true,
         }
@@ -110,6 +110,8 @@ pub struct ProviderConfig {
     pub base_url: Option<String>,
     pub model: String,
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<u64>,
     /// Captured solely to reject raw secrets in config files (Rule #3).
     #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
@@ -180,6 +182,7 @@ impl Default for MachineConfig {
                 base_url: Some("http://127.0.0.1:11434/v1".to_string()),
                 model: "qwen2.5-coder:7b".to_string(),
                 api_key_env: None,
+                timeout_sec: None,
                 api_key: None,
             },
         );

@@ -84,7 +84,7 @@ impl QueueManager {
                             }
                         }
                         PreflightDecision::Defer { reason } => {
-                            let _ = self.set_waiting_resources_step(job_id);
+                            let _ = self.set_waiting_resources_step(job_id, &reason);
                             tracing::debug!(job_id = %job_id, reason = %reason, "Pre-flight guard deferred job");
                         }
                     }
@@ -147,12 +147,25 @@ impl QueueManager {
         })
     }
 
-    fn set_waiting_resources_step(&self, job_id: &str) -> Result<()> {
+    fn set_waiting_resources_step(&self, job_id: &str, reason: &str) -> Result<()> {
+        let short_reason: String = reason.chars().take(96).collect();
+        let step = format!("waiting_resources ({short_reason})");
         self.lock_conn().execute(
             "UPDATE jobs
-             SET current_step = 'waiting_resources'
-             WHERE id = ?1 AND status = 'queued' AND current_step != 'waiting_resources'",
-            params![job_id],
+             SET current_step = ?1
+             WHERE id = ?2 AND status = 'queued' AND current_step != ?1",
+            params![step, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_running_step(&self, job_id: &str, step_label: &str) -> Result<()> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.lock_conn().execute(
+            "UPDATE jobs
+             SET status = 'running', current_step = ?1, started_at = COALESCE(started_at, ?2)
+             WHERE id = ?3 AND status IN ('queued', 'running')",
+            params![step_label, now_ms, job_id],
         )?;
         Ok(())
     }
@@ -278,7 +291,12 @@ impl QueueManager {
         let affected = self.lock_conn().execute(
             "UPDATE jobs
              SET status = 'failed', current_step = 'timed_out', finished_at = ?1
-             WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ?2",
+             WHERE status = 'running'
+               AND started_at IS NOT NULL
+               AND COALESCE(
+                     (SELECT MAX(c.created_at) FROM checkpoints c WHERE c.job_id = jobs.id),
+                     started_at
+                   ) < ?2",
             params![now_ms, cutoff_ms],
         )?;
         Ok(affected)

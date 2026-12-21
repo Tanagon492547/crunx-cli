@@ -1,27 +1,52 @@
 use anyhow::Result;
 use owo_colors::OwoColorize;
 
-use crate::config::machine::{ConcurrencySetting, MachineConfig};
+use crate::config::machine::{ConcurrencySetting, MachineConfig, ProviderType};
 use crate::config::{
     default_machine_config_path, default_server_token_path, generate_random_hex_token,
-    read_secret_token_file, save_machine_config, write_secret_token_file,
+    load_machine_config, read_secret_token_file, save_machine_config, write_secret_token_file,
 };
-use crate::hardware::ollama_parallel_advisory;
 use crate::hardware::scanner::scan_hardware_default;
+use crate::hardware::{
+    compute_recommended_local_timeout_sec, compute_recommended_ram_headroom_percent,
+    ollama_parallel_advisory,
+};
 
-pub fn execute(force: bool, rotate_token: bool, quiet: bool) -> Result<()> {
+pub fn execute(force: bool, rotate_token: bool, rescan_hardware: bool, quiet: bool) -> Result<()> {
     let profile = scan_hardware_default();
+    let auto_ram_headroom = compute_recommended_ram_headroom_percent(profile.total_ram_mb);
+    let auto_timeout = compute_recommended_local_timeout_sec(profile.vram_total_mb);
     let config_path = default_machine_config_path()?;
     let token_path = default_server_token_path()?;
 
     let mut cfg = MachineConfig::default();
     cfg.hardware.max_concurrency = ConcurrencySetting::Auto("auto".to_string());
+    cfg.hardware.ram_headroom_percent = auto_ram_headroom;
+    if let Some(p) = cfg.providers.get_mut("local_main") {
+        if p.provider_type == ProviderType::OpenaiCompatible {
+            p.timeout_sec = Some(auto_timeout);
+        }
+    }
 
-    let wrote_config = if !config_path.exists() || force {
-        save_machine_config(&config_path, &cfg, force)?;
-        true
+    let (active_cfg, cfg_status) = if !config_path.exists() {
+        save_machine_config(&config_path, &cfg, false)?;
+        (cfg, "created")
+    } else if force {
+        save_machine_config(&config_path, &cfg, true)?;
+        (cfg, "reset (--force)")
+    } else if rescan_hardware {
+        let mut existing = load_machine_config(&config_path)?;
+        existing.hardware.max_concurrency = ConcurrencySetting::Auto("auto".to_string());
+        existing.hardware.ram_headroom_percent = auto_ram_headroom;
+        if let Some(p) = existing.providers.get_mut("local_main") {
+            if p.provider_type == ProviderType::OpenaiCompatible {
+                p.timeout_sec = Some(auto_timeout);
+            }
+        }
+        save_machine_config(&config_path, &existing, true)?;
+        (existing, "updated hardware tuning (--rescan-hardware)")
     } else {
-        false
+        (cfg, "kept existing (use --rescan-hardware or --force)")
     };
 
     let (generated_passphrase, token_existed) = if rotate_token || !token_path.exists() {
@@ -52,10 +77,11 @@ pub fn execute(force: bool, rotate_token: bool, quiet: bool) -> Result<()> {
             "  Queue Cap : {} (auto-recommended concurrency)",
             profile.recommended_concurrency.to_string().bold().green()
         );
-        if let Some(msg) = ollama_parallel_advisory(profile.recommended_concurrency, &cfg) {
+        println!("  RAM Guard : {}% headroom", auto_ram_headroom);
+        println!("  Timeout   : {}s per local chunk (editable in config.toml)", auto_timeout);
+        if let Some(msg) = ollama_parallel_advisory(profile.recommended_concurrency, &active_cfg) {
             println!("  {} {}", "Advisory  :".yellow().bold(), msg);
         }
-        let cfg_status = if wrote_config { "created" } else { "kept existing (use --force to reset)" };
         println!("  Config    : {} ({cfg_status})", config_path.display());
 
         if let Some(ref fresh) = generated_passphrase {

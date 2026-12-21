@@ -169,7 +169,66 @@ fn slice_capped(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Returns `true` for the 5 full tree-sitter languages plus 15+ extended source extensions.
+pub fn is_scannable_source_file(path: &Path) -> bool {
+    if SupportedLanguage::from_path(path).is_some() {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    matches!(
+        ext.as_str(),
+        "vue"
+            | "svelte"
+            | "astro"
+            | "php"
+            | "java"
+            | "kt"
+            | "kts"
+            | "cs"
+            | "dart"
+            | "rb"
+            | "swift"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "sql"
+            | "sh"
+    )
+}
+
 fn fallback_preview(source: &str) -> String {
+    const SIGNATURE_KEYWORDS: &[&str] = &[
+        "class ",
+        "interface ",
+        "struct ",
+        "enum ",
+        "function ",
+        "def ",
+        "fn ",
+        "pub ",
+        "public ",
+        "private ",
+        "protected ",
+        "export ",
+        "CREATE TABLE",
+        "ALTER TABLE",
+        "<script",
+    ];
+    let sig_lines: Vec<&str> = source
+        .lines()
+        .filter(|l| {
+            let trimmed = l.trim();
+            !trimmed.is_empty() && SIGNATURE_KEYWORDS.iter().any(|kw| trimmed.contains(kw))
+        })
+        .take(FALLBACK_MAX_LINES)
+        .collect();
+    if !sig_lines.is_empty() {
+        return sig_lines.join("\n");
+    }
     source
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -235,5 +294,21 @@ export function createAuth(cfg: AuthConfig): AuthService {
         assert!(skel.contains("function createAuth(cfg: AuthConfig): AuthService"));
         assert!(!skel.contains("internalDetail"));
         assert!(!skel.contains("body omitted"));
+    }
+
+    #[test]
+    fn recognizes_extended_languages_and_extracts_signature_fallback() {
+        for ext in ["vue", "svelte", "astro", "php", "java", "kt", "cs", "dart", "rb", "swift", "c", "cpp", "h", "hpp", "sql", "sh"] {
+            let p = std::path::PathBuf::from(format!("demo.{ext}"));
+            assert!(is_scannable_source_file(&p), "expected .{ext} to be scannable");
+        }
+        assert!(!is_scannable_source_file(Path::new("README.md")));
+        assert!(!is_scannable_source_file(Path::new("image.png")));
+
+        let php_src = "<?php\n// comment line\n$tmp = 1;\npublic class AuthController {\n    public function login($user) {\n        return true;\n    }\n}\n";
+        let preview = extract_skeleton(Path::new("AuthController.php"), php_src);
+        assert!(preview.contains("public class AuthController"));
+        assert!(preview.contains("public function login($user)"));
+        assert!(!preview.contains("$tmp = 1;"));
     }
 }

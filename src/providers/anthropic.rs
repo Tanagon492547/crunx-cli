@@ -64,8 +64,9 @@ impl AnthropicProvider {
             .base_url
             .clone()
             .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_string());
+        let timeout_sec = cfg.timeout_sec.unwrap_or(DEFAULT_TIMEOUT_SECS).max(10);
         let client = Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(timeout_sec))
             .build()
             .context("Failed to initialize HTTP client")?;
 
@@ -190,6 +191,7 @@ mod tests {
             base_url: Some(format!("http://{addr}")),
             model: "claude-sonnet-4-20250514".to_string(),
             api_key_env: Some(ENV_NAME.to_string()),
+            timeout_sec: None,
             api_key: None,
         };
 
@@ -225,6 +227,7 @@ mod tests {
             base_url: None,
             model: "claude-sonnet-4-20250514".to_string(),
             api_key_env: None,
+            timeout_sec: None,
             api_key: None,
         };
         assert!(AnthropicProvider::from_config("claude_none", &no_env_cfg).is_err());
@@ -234,6 +237,7 @@ mod tests {
             base_url: None,
             model: "claude-sonnet-4-20250514".to_string(),
             api_key_env: Some(UNSET_ENV.to_string()),
+            timeout_sec: None,
             api_key: None,
         };
         assert!(AnthropicProvider::from_config("claude_unset", &unset_cfg).is_err());

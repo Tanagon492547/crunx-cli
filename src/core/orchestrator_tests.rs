@@ -272,3 +272,78 @@ async fn resumes_from_sqlite_checkpoint_and_combines_static_plus_ai() {
     assert_eq!(out.test_cases.len(), 1);
     assert_eq!(qm.load_checkpoints(&job_id).unwrap().len(), 2);
 }
+
+struct FlakyChunkProvider {
+    calls: AtomicUsize,
+}
+
+impl LlmProvider for FlakyChunkProvider {
+    fn name(&self) -> &str {
+        "flaky"
+    }
+
+    fn model(&self) -> &str {
+        "mock-flaky:7b"
+    }
+
+    fn complete<'a>(&'a self, _req: &'a LlmRequest) -> BoxFuture<'a, Result<LlmResponse>> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            // Chunk 0 succeeds on call #0; chunk 1 fails both retry attempts (#1 and #2).
+            if idx == 0 {
+                Ok(LlmResponse {
+                    content: r#"{"findings":[{"id":"SEC-OK","severity":"P2","source":"ai","category":"security","file":"src/mod_0.rs","line":1,"title":"Real finding","description":"d","fix_suggestion":"f","evidence":null}],"test_cases":[]}"#.to_string(),
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(25),
+                    model: "mock-flaky:7b".to_string(),
+                })
+            } else {
+                Err(anyhow::anyhow!("request timed out after 600s"))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn retries_failed_chunk_and_returns_partial_report_when_later_chunk_fails() {
+    let dir = tempdir().unwrap();
+    let qm = QueueManager::open(&dir.path().join("queue.db"), QueueConfig::default()).unwrap();
+    let enq = qm
+        .enqueue(&NewJobRequest {
+            project_id: "demo-12345678".to_string(),
+            actor: "athen".to_string(),
+            project_name: "demo".to_string(),
+            target: "src/mod_0.rs".to_string(),
+            total_chunks: 2,
+        })
+        .unwrap();
+    let job_id = enq.ticket().job_id.clone();
+
+    let provider = FlakyChunkProvider {
+        calls: AtomicUsize::new(0),
+    };
+    let brief = sample_brief();
+    let graph = sample_graph(&[100]);
+    let out = run_hybrid_scan(
+        OrchestratorInput {
+            project_root: None,
+            job_id: Some(&job_id),
+            brief: &brief,
+            graph: &graph,
+            static_findings: &[],
+            focus: ScanFocus::All,
+            context_budget_tokens: 4096,
+            max_output_tokens: 512,
+            on_progress: None,
+        },
+        &provider,
+        Some(&qm),
+    )
+    .await
+    .expect("should return partial report when chunk 2 fails after chunk 1 succeeded");
+
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3); // 1 success + 2 attempts
+    assert!(out.findings.iter().any(|f| f.id == "SEC-OK"));
+    assert!(out.findings.iter().any(|f| f.id == "CRUX-SKIP" && f.description.contains("provider_timeout")));
+    assert_eq!(qm.load_checkpoints(&job_id).unwrap().len(), 2);
+}

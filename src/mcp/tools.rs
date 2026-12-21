@@ -342,19 +342,29 @@ fn handle_get_scan_status(ctx: &McpContext, raw_args: Value) -> Value {
         );
     }
 
-    wrap_tool_json(
-        json!({
-            "status": job.status.as_str(),
-            "job_id": job.id,
-            "project_id": job.project_id,
-            "actor": job.actor,
-            "current_step": job.current_step,
-            "completed_chunks": job.completed_chunks,
-            "total_chunks": job.total_chunks,
-            "report_ready": job.report_path.is_some()
-        }),
-        false,
-    )
+    let guidance = if job.status.as_str() == "failed"
+        || job.current_step.starts_with("waiting_resources")
+    {
+        Some(crate::cli::hints::recovery_hint(&job.current_step))
+    } else {
+        None
+    };
+
+    let mut payload = json!({
+        "status": job.status.as_str(),
+        "job_id": job.id,
+        "project_id": job.project_id,
+        "actor": job.actor,
+        "current_step": job.current_step,
+        "completed_chunks": job.completed_chunks,
+        "total_chunks": job.total_chunks,
+        "report_ready": job.report_path.is_some()
+    });
+    if let Some(hint) = guidance {
+        payload["guidance"] = json!(hint);
+    }
+
+    wrap_tool_json(payload, false)
 }
 
 fn handle_get_report(ctx: &McpContext, raw_args: Value) -> Value {
@@ -441,6 +451,98 @@ fn spawn_background_scan(job: BackgroundScanJob) {
             run_enabled_scanners_async(&static_target, &job.effective.project.scanners)
                 .await
                 .all_findings();
+
+        let remote_url = job
+            .effective
+            .machine
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(server_url) = remote_url {
+            let token = match crate::config::machine::resolve_client_token(&job.effective.machine.server) {
+                Ok(t) => t,
+                Err(_) => {
+                    let _ = qm.mark_failed(&job.job_id, "not_logged_in_remote");
+                    return;
+                }
+            };
+            let _ = qm.mark_running_step(&job.job_id, "remote_submitted");
+            let remote_req = crate::server::dto::SubmitJobRequest {
+                project_id: job.project_id.clone(),
+                actor: job.actor.clone(),
+                project_name: job.project_name.clone(),
+                target_scope: job.target_scope.clone(),
+                focus: job.focus.as_str().to_string(),
+                route: Some(job.route.as_str().to_string()),
+                ephemeral: job.ephemeral,
+                brief_content: job.brief.content,
+                brief_raw_tokens: job.brief.raw_tokens,
+                brief_tokens: job.brief.estimated_tokens,
+                graph_raw_code_tokens: job.graph.raw_code_tokens,
+                nodes: job
+                    .graph
+                    .nodes
+                    .into_iter()
+                    .map(|n| crate::server::dto::RemoteCodeNode {
+                        rel_path: n.rel_path,
+                        hop: n.hop,
+                        is_skeleton: n.is_skeleton,
+                        content: n.content,
+                        estimated_tokens: n.estimated_tokens,
+                    })
+                    .collect(),
+                static_findings,
+            };
+
+            match crate::cli::remote::submit_and_wait(
+                &server_url,
+                &token,
+                &remote_req,
+                job.effective.machine.queue.job_timeout_sec,
+                true,
+            )
+            .await
+            {
+                Ok(mut report) => {
+                    crate::core::verifier::verify_receipts(
+                        &job.project_root,
+                        &mut report.findings,
+                        &mut report.test_cases,
+                    );
+                    let markdown = crate::reporters::Reporter::render(
+                        &crate::reporters::markdown::MarkdownReporter,
+                        &report,
+                    );
+                    match crate::reporters::fs_guard::write_isolated_report(
+                        &job.effective.reports_dir,
+                        &job.project_root,
+                        &report,
+                        &markdown,
+                        job.ephemeral,
+                        job.effective.machine.queue.retention_days,
+                    ) {
+                        Ok(saved) => {
+                            let _ = qm.record_token_usage(&job.job_id, &report.token_stats);
+                            let saved_path = saved
+                                .as_ref()
+                                .map(|s| s.markdown_path.to_string_lossy().to_string());
+                            let _ = qm.mark_completed(&job.job_id, saved_path.as_deref());
+                        }
+                        Err(_) => {
+                            let _ = qm.mark_failed(&job.job_id, "report_write_failed");
+                        }
+                    }
+                }
+                Err(err) => {
+                    let reason = crate::cli::hints::classify_provider_error(&err);
+                    let _ = qm.mark_failed(&job.job_id, reason);
+                }
+            }
+            return;
+        }
 
         let _ = execute_scan_job(
             ScanJobSpec {

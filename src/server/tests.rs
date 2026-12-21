@@ -50,6 +50,7 @@ async fn spawn_test_server(
     let reports_dir = dir.join("reports");
     let db_path = dir.join("queue.db");
     let mut machine = MachineConfig::default();
+    machine.hardware.ram_headroom_percent = 0;
     machine.server.rate_limit_per_minute = rate_limit;
     machine.server.max_request_mb = max_request_mb;
     machine.providers.insert(
@@ -59,6 +60,7 @@ async fn spawn_test_server(
             base_url: Some(llm_base_url),
             model: "mock:7b".to_string(),
             api_key_env: None,
+            timeout_sec: None,
             api_key: None,
         },
     );
@@ -254,6 +256,7 @@ async fn session_login_expiry_and_logout_lifecycle() {
             base_url: Some(llm_url),
             model: "mock:7b".to_string(),
             api_key_env: None,
+            timeout_sec: None,
             api_key: None,
         },
     );

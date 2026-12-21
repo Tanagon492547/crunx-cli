@@ -36,8 +36,11 @@ pub fn verify_receipts(
         }
 
         let is_static = finding.source == FindingSource::Static;
-        ev.verified = verify_evidence(&canonical_root, &ev, is_static);
+        ev.verified = verify_evidence(&canonical_root, &mut ev, is_static);
         if ev.verified {
+            if ev.line_start.is_some() {
+                finding.line = ev.line_start;
+            }
             summary.verified_count += 1;
         } else {
             summary.unverified_count += 1;
@@ -58,7 +61,7 @@ pub fn verify_receipts(
             ev.file = tc.target_file.clone();
         }
 
-        ev.verified = verify_evidence(&canonical_root, &ev, false);
+        ev.verified = verify_evidence(&canonical_root, &mut ev, false);
         if ev.verified {
             summary.verified_count += 1;
         } else {
@@ -70,7 +73,7 @@ pub fn verify_receipts(
     summary
 }
 
-fn verify_evidence(canonical_root: &Path, ev: &Evidence, is_static: bool) -> bool {
+fn verify_evidence(canonical_root: &Path, ev: &mut Evidence, is_static: bool) -> bool {
     let raw_file = ev.file.trim();
     if raw_file.is_empty() {
         return false;
@@ -135,7 +138,33 @@ fn verify_evidence(canonical_root: &Path, ev: &Evidence, is_static: bool) -> boo
     };
 
     let window = lines[start_idx..end_idx].join("\n");
-    normalize_ws(&window).contains(&needle)
+    if normalize_ws(&window).contains(&needle) {
+        return true;
+    }
+
+    // Auto-line relocation for small local models that quote real code with an off-by-N line number.
+    // Pass 1: exact single-line match (avoids matching the preceding line via pair window).
+    if needle.len() >= 12 {
+        for (i, line) in lines.iter().enumerate() {
+            if normalize_ws(line).contains(&needle) {
+                let relocated = i + 1;
+                ev.line_start = Some(relocated);
+                ev.line_end = Some(relocated);
+                return true;
+            }
+        }
+        // Pass 2: 2-line adjacent match for wrapped snippets.
+        for i in 0..lines.len().saturating_sub(1) {
+            let pair = format!("{}\n{}", lines[i], lines[i + 1]);
+            if normalize_ws(&pair).contains(&needle) {
+                ev.line_start = Some(i + 1);
+                ev.line_end = Some(i + 2);
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn normalize_ws(s: &str) -> String {
@@ -208,5 +237,30 @@ mod tests {
         assert!(tests[0].evidence.as_ref().unwrap().verified);
         assert_eq!(summary.verified_count, 2);
         assert_eq!(summary.unverified_count, 3);
+    }
+
+    #[test]
+    fn relocates_in_bounds_wrong_line_number_to_real_snippet_line() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/widget.ts"),
+            "// line 1\n// line 2\n// line 3\n// line 4\n// line 5\nconst sel = \"#emblaId-\" + id.toString();\n// line 7\n",
+        )
+        .unwrap();
+
+        let mut findings = vec![make_finding(
+            "src/widget.ts",
+            Some(1),
+            Some("const sel = \"#emblaId-\" + id.toString();"),
+        )];
+        let mut tests = Vec::new();
+        let summary = verify_receipts(dir.path(), &mut findings, &mut tests);
+
+        assert_eq!(summary.verified_count, 1);
+        assert_eq!(summary.unverified_count, 0);
+        assert_eq!(findings[0].line, Some(6));
+        assert!(findings[0].evidence.as_ref().unwrap().verified);
+        assert_eq!(findings[0].evidence.as_ref().unwrap().line_start, Some(6));
     }
 }

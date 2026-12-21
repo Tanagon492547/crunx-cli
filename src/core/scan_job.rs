@@ -98,7 +98,8 @@ pub async fn execute_scan_job(
         Ok(out) => out,
         Err(err) => {
             if let Some(qm) = queue {
-                let _ = qm.mark_failed(&spec.job_id, "provider_error");
+                let reason = crate::cli::hints::classify_provider_error(&err);
+                let _ = qm.mark_failed(&spec.job_id, reason);
             }
             return Err(err);
         }
