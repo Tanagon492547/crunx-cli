@@ -11,10 +11,10 @@
 CRUX is engineered around **zero-leak reporting**, **secret shielding**, and **multi-project isolation** by default.
 
 ### 1. Zero-Leak Reporting & Multi-Project Isolation (`UE-06`, `UE-02`)
-- **Outside the Git repository:** Vulnerability reports (`.md`, `.json`, `.html`) are written to `~/.crux/reports/<project-slug>-<hash8>/<actor>/` by default. CRUX refuses to write into an unignored directory inside any Git working tree (`UE-06`).
+- **Outside the Git repository:** Vulnerability reports (`.md`, `.json`) are written to `~/.crux/reports/<project-slug>-<hash8>/<actor>/` by default. CRUX refuses to write into an unignored directory inside any Git working tree (`UE-06`).
 - **Collision-free isolation:** `project_id` hashes the normalized canonical path (stripping Windows `\\?\` / `\\?\UNC\` verbatim prefixes and normalizing `/` separators).
 - **Owner-only permissions:** Unix enforces `0700` on directories and `0600` on report and SQLite files; Windows applies OS ACL fallback. `latest.*` files are written directly (never symlinks) so Windows does not require elevated privileges.
-- **TTL & stray detection:** Expired reports are pruned automatically according to `retention_days`. `crux doctor` flags stray `*.crux-report.{md,json,html}` and `reports/latest.*` files found inside a repository.
+- **TTL & stray detection:** Expired reports are pruned automatically according to `retention_days`. `crux doctor` flags stray `*.crux-report.{md,json}` and `reports/latest.*` files found inside a repository.
 
 ### 2. Redactor & Secret Shield
 - **No raw secrets in config:** `MachineConfig::validate()` rejects raw `api_key` and `auth_token` fields in TOML configs and requires `UPPER_SNAKE_CASE` environment variable names (`api_key_env`, `auth_token_env`).
@@ -33,9 +33,9 @@ CRUX is engineered around **zero-leak reporting**, **secret shielding**, and **m
 - **Conditional confirmation gate (`UE-01`, `UE-03`, `UE-04`, `UE-05`):** Safe local scans proceed without friction. Missing `.git`, oversized scopes, Cloud routing (evaluated per `route`), or stale state docs require explicit confirmation with a `dry_run_token`.
 - **Silent `stdout`:** In `crux mcp` mode, banners and logs are never emitted to `stdout`, preventing JSON-RPC framing corruption.
 
-### 5. 0-Token Receipt Verifier & XSS-Safe Offline HTML
+### 5. 0-Token Receipt Verifier
 - Every finding and test case with an `evidence` block is checked against real local files (`file`, line range, and snippet). Hallucinated citations are tagged `[UNVERIFIED]`.
-- `HtmlReporter` produces single-file, 100% offline HTML5 reports with zero external CDNs, fonts, or scripts. All untrusted strings (`&`, `<`, `>`, `"`, `'`) are strictly HTML-escaped before interpolation.
+- Reports default to compact Markdown (`.md`) backed by intermediate JSON (`.json`)—minimizing token overhead when humans or AI agents inspect findings.
 
 ### 6. Transport Security Note
 When binding `crux serve` to a non-loopback interface, always place it behind TLS termination, Tailscale, WireGuard, or an SSH tunnel.

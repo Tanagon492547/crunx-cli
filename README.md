@@ -34,7 +34,7 @@ flowchart LR
     STAT --> Q
     Q --> LLM["LlmProvider (Local / Anthropic / Gemini)"]
     LLM --> VER["0-Token Receipt Verifier"]
-    VER --> REP["Isolated .md / .json / .html (UE-06)"]
+    VER --> REP["Isolated .md / .json (UE-06)"]
     VER --> LED["Token Ledger (crux stats)"]
 ```
 
@@ -52,9 +52,9 @@ flowchart LR
 | **Tokens saved before calling any LLM** | **7,669 tokens (~71.2%)** |
 | Target context budget | 6,144 tokens (`WITHIN BUDGET`) |
 
-#### 2. Live Local GPU Run (`crux scan src/fs_perm.rs --focus security --format html`)
+#### 2. Live Local GPU Run (`crux scan src/fs_perm.rs --focus security`)
 
-Measured on an RTX 3050 Ti Laptop GPU (4 GB VRAM) using `qwen2.5-coder:7b` via local Ollama:
+Measured on an RTX 3050 Ti Laptop GPU (4 GB VRAM) using `qwen2.5-coder:7b` via local Ollama (outputs compact `.md` + intermediate `.json` so AI agents spend minimal tokens reading reports):
 
 | Metric | Value |
 | :--- | ---: |
@@ -88,11 +88,11 @@ crux doctor
 # 3. Preview exact token budget & micro-tasks (0 LLM tokens)
 crux scan src/cli/init.rs --dry-run
 
-# 4. Run a scan and save an isolated offline HTML report
-crux scan src/cli/init.rs --format html
+# 4. Run a scan and save a token-efficient Markdown report (+ .json)
+crux scan src/cli/init.rs
 
-# 5. Convert any saved JSON report to offline HTML on demand (0 LLM tokens)
-crux report latest --format html
+# 5. Read the latest isolated Markdown report (or convert .json -> .md at 0 LLM tokens)
+crux report latest
 
 # 6. Inspect your Token Ledger savings & project leaderboard
 crux stats
@@ -107,11 +107,11 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 | :--- | :--- |
 | `crux init [--force]` | Scan CPU/RAM/GPU VRAM and initialize `~/.crux/config.toml`. |
 | `crux doctor` | Run diagnostics: hardware, live Pre-Flight RAM/VRAM, config/secret rules, routing, provider reachability, `UE-06` hygiene, SQLite queue, and static/CVE scanners. |
-| `crux scan [TARGET]` | Hybrid 0-token + AI scan (`--diff`, `--dry-run`, `--focus all\|security\|test\|perf`, `--route scan\|deep-audit\|summarize`, `--deep`, `--format md\|json\|html`, `--ephemeral`). |
+| `crux scan [TARGET]` | Hybrid 0-token + AI scan (`--diff`, `--dry-run`, `--focus all\|security\|test\|perf`, `--route scan\|deep-audit\|summarize`, `--deep`, `--format md\|json`, `--ephemeral`). |
 | `crux status [JOB_ID]` | Inspect job progress, chunk checkpoints, or `waiting_resources` status. |
 | `crux queue [--all]` | View strict FIFO queue (scoped to the current project by default). |
 | `crux cancel <JOB_ID>` | Cancel a queued or running job. |
-| `crux report [latest\|JOB_ID]` | Read isolated `.md`/`.json`/`.html` reports (on-demand `.json` → `.html` conversion at 0 tokens). |
+| `crux report [latest\|JOB_ID]` | Read isolated `.md` / `.json` reports (token-efficient Markdown, with on-demand `.json` → `.md` conversion at 0 tokens). |
 | `crux stats` | View Token Ledger savings (`--me`, `--leaderboard`, `--days <N\|all>`, `--all`). |
 | `crux serve` | Start the self-hosted Team HTTP daemon (`--host`, `--port`, `--ephemeral`; requires `CRUX_SERVER_TOKEN`). |
 | `crux mcp` | Start the async MCP server over `stdio` (strictly silent `stdout` for non-JSON-RPC). |
@@ -203,8 +203,10 @@ crux scan --diff
 crux scan src/auth.rs --focus security
 crux scan src/auth.rs --focus test
 
-# ส่งออกเป็นไฟล์ HTML แบบ Single-File ออฟไลน์ 100% (มีตัวกรอง P0–P3 / Unverified ในตัว)
-crux scan src/auth.rs --format html
+# ส่งออกเป็น Markdown (.md) แบบกระชับ (ค่าเริ่มต้น — ประหยัด Token เวลา AI/คน นำไปอ่านต่อ)
+crux scan src/auth.rs --format md
+# หรือส่งออกเป็น JSON กลางสำหรับ tool อื่น:
+crux scan src/auth.rs --format json
 
 # สแกนแบบชั่วคราว (ไม่เขียนไฟล์รายงานและไม่ลง SQLite ค้างไว้บนดิสก์)
 crux scan src/auth.rs --ephemeral
@@ -223,10 +225,9 @@ crux --quiet scan src/auth.rs --format json --ephemeral
 
 **ดูรายงาน (แยกเก็บนอก Git repo ที่ `~/.crux/reports/<project-slug>-<hash8>/<actor>/`):**
 ```bash
-crux report latest                  # อ่านรายงาน Markdown ล่าสุดของโปรเจกต์ปัจจุบัน
+crux report latest                  # อ่าน/แปลงรายงาน Markdown ล่าสุดของโปรเจกต์ปัจจุบัน (0 Token!)
 crux report latest --format json    # อ่านข้อมูล JSON กลาง
-crux report latest --format html    # เปิด/แปลงรายงาน .json -> .html แบบสด (0 Token!)
-crux report <JOB_ID> --format html  # อ่านรายงานย้อนหลังตาม Job ID
+crux report <JOB_ID>                # อ่านรายงาน Markdown ย้อนหลังตาม Job ID
 crux report --all                   # ดูรายชื่อโฟลเดอร์โปรเจกต์ทั้งหมดที่มีรายงาน
 ```
 

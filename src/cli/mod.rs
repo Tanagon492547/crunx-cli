@@ -70,7 +70,6 @@ impl ScanFocus {
 pub enum ReportFormat {
     Md,
     Json,
-    Html,
 }
 
 #[derive(Debug, Subcommand)]

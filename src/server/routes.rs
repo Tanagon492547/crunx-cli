@@ -169,7 +169,6 @@ pub async fn submit_job(
                     target_scope: req.target_scope,
                     focus,
                     route,
-                    format: crate::cli::ReportFormat::Md,
                     ephemeral: is_ephemeral,
                     brief,
                     graph,

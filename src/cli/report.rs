@@ -7,7 +7,7 @@ use crate::cli::ReportFormat;
 use crate::config::load_effective_for_root;
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::reporters::fs_guard::resolve_report_path;
-use crate::reporters::html::HtmlReporter;
+use crate::reporters::markdown::MarkdownReporter;
 use crate::reporters::model::ScanReport;
 use crate::reporters::Reporter;
 
@@ -36,12 +36,18 @@ pub fn execute(opts: ReportOptions) -> Result<()> {
     let actor = resolve_actor(opts.actor.as_deref(), &project_root, &effective.project);
     let format = opts.format.unwrap_or(ReportFormat::Md);
 
-    let content = load_rendered_report(&effective.reports_dir, &project_id, &actor.name, &opts.target, format)?;
+    let content = load_rendered_report(
+        &effective.reports_dir,
+        &project_id,
+        &actor.name,
+        &opts.target,
+        format,
+    )?;
     print!("{content}");
     Ok(())
 }
 
-/// Loads a saved report, or converts `.json` -> `.html` on the fly (0 Token) when `.html` is missing.
+/// Loads a saved report, or converts `.json` -> `.md` on the fly (0 Token) when `.md` is missing.
 pub(crate) fn load_rendered_report(
     reports_dir: &Path,
     project_id: &str,
@@ -49,27 +55,30 @@ pub(crate) fn load_rendered_report(
     target: &str,
     format: ReportFormat,
 ) -> Result<String> {
-    if format == ReportFormat::Html {
-        if let Ok(html_path) = resolve_report_path(reports_dir, project_id, actor, target, "html") {
-            if let Ok(existing_html) = fs::read_to_string(&html_path) {
-                return Ok(existing_html);
+    if format == ReportFormat::Md {
+        if let Ok(md_path) = resolve_report_path(reports_dir, project_id, actor, target, "md") {
+            if let Ok(existing_md) = fs::read_to_string(&md_path) {
+                return Ok(existing_md);
             }
         }
 
         let json_path = resolve_report_path(reports_dir, project_id, actor, target, "json")?;
-        let raw_json = fs::read_to_string(&json_path)
-            .with_context(|| format!("No JSON report found at {} to render HTML", json_path.display()))?;
-        let parsed: ScanReport = serde_json::from_str(&raw_json)
-            .with_context(|| format!("Failed to parse ScanReport JSON at {}", json_path.display()))?;
-        return Ok(HtmlReporter.render(&parsed));
+        let raw_json = fs::read_to_string(&json_path).with_context(|| {
+            format!(
+                "No JSON report found at {} to render Markdown",
+                json_path.display()
+            )
+        })?;
+        let parsed: ScanReport = serde_json::from_str(&raw_json).with_context(|| {
+            format!(
+                "Failed to parse ScanReport JSON at {}",
+                json_path.display()
+            )
+        })?;
+        return Ok(MarkdownReporter.render(&parsed));
     }
 
-    let ext = match format {
-        ReportFormat::Md => "md",
-        ReportFormat::Json => "json",
-        ReportFormat::Html => unreachable!(),
-    };
-    let path = resolve_report_path(reports_dir, project_id, actor, target, ext)?;
+    let path = resolve_report_path(reports_dir, project_id, actor, target, "json")?;
     fs::read_to_string(&path).with_context(|| format!("No report found at {}", path.display()))
 }
 
@@ -81,7 +90,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn renders_html_on_demand_from_saved_json_report() {
+    fn renders_markdown_on_demand_from_saved_json_report() {
         let dir = tempdir().unwrap();
         let repo = dir.path().join("repo");
         let reports_dir = dir.path().join("reports");
@@ -108,20 +117,23 @@ mod tests {
             test_cases: Vec::new(),
         };
 
-        // Write ONLY .json and .md (no .html file on disk)
-        write_isolated_report(&reports_dir, &repo, &report, "# MD", None, false, 7).unwrap();
+        let saved = write_isolated_report(&reports_dir, &repo, &report, "# MD", false, 7)
+            .unwrap()
+            .unwrap();
+        // Remove .md files to simulate JSON-only archive
+        fs::remove_file(&saved.markdown_path).unwrap();
+        fs::remove_file(&saved.latest_md_path).unwrap();
 
-        let html = load_rendered_report(
+        let md = load_rendered_report(
             &reports_dir,
             "demo-11223344",
             "athen",
             "latest",
-            ReportFormat::Html,
+            ReportFormat::Md,
         )
         .unwrap();
-        assert!(html.starts_with("<!DOCTYPE html>"));
-        assert!(html.contains("demo-proj"));
-        assert!(html.contains("1600"));
-        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(md.starts_with("# CRUX Scan Report"));
+        assert!(md.contains("demo-proj"));
+        assert!(md.contains("1600"));
     }
 }

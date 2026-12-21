@@ -22,7 +22,6 @@ use crate::providers::routing::{resolve_route, RoutingRole};
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{ensure_safe_reports_dir, write_isolated_report};
-use crate::reporters::html::HtmlReporter;
 use crate::reporters::markdown::MarkdownReporter;
 use crate::reporters::Reporter;
 use crate::scanners::run_enabled_scanners_async;
@@ -122,7 +121,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .unwrap_or_else(|| if opts.diff { "--diff".to_string() } else { ".".to_string() });
 
     // 2. Remote Mode B: transmit ONLY redacted context (no `abs_path`) to `crux serve`
-    let (report, markdown, html, saved) = if let Some(ref server_url) = effective.machine.server_url {
+    let (report, markdown, saved) = if let Some(ref server_url) = effective.machine.server_url {
         let token = resolve_server_token(&effective.machine.server)?;
         let remote_req = SubmitJobRequest {
             project_id: project_id.clone(),
@@ -163,17 +162,15 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         verify_receipts(&project_root, &mut report.findings, &mut report.test_cases);
 
         let markdown = MarkdownReporter.render(&report);
-        let html = (opts.format == ReportFormat::Html).then(|| HtmlReporter.render(&report));
         let saved = write_isolated_report(
             &effective.reports_dir,
             &project_root,
             &report,
             &markdown,
-            html.as_deref(),
             opts.ephemeral,
             effective.machine.queue.retention_days,
         )?;
-        (report, markdown, html, saved)
+        (report, markdown, saved)
     } else {
         // 3. Local Mode: register job in SQLite FIFO queue & run shared executor
         let queue_opt = if opts.ephemeral {
@@ -207,7 +204,6 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                 target_scope,
                 focus: opts.focus,
                 route: opts.route,
-                format: opts.format,
                 ephemeral: opts.ephemeral,
                 brief,
                 graph,
@@ -219,18 +215,16 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
             queue_opt.as_ref(),
         )
         .await?;
-        (out.report, out.markdown, out.html, out.saved)
+        (out.report, out.markdown, out.saved)
     };
 
     let primary_saved_path = saved.as_ref().map(|s| match opts.format {
-        ReportFormat::Html => s.html_path.as_deref().unwrap_or(&s.markdown_path),
         ReportFormat::Json => s.json_path.as_path(),
         ReportFormat::Md => s.markdown_path.as_path(),
     });
 
     if opts.ephemeral {
         let rendered = match opts.format {
-            ReportFormat::Html => html.unwrap_or_else(|| HtmlReporter.render(&report)),
             ReportFormat::Json => serde_json::to_string_pretty(&report)?,
             ReportFormat::Md => markdown,
         };

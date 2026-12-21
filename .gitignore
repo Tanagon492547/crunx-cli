@@ -21,7 +21,6 @@ crux_project_blueprint.html
 reports/
 *.crux-report.md
 *.crux-report.json
-*.crux-report.html
 
 # OS & editor clutter
 .DS_Store

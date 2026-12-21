@@ -62,8 +62,21 @@ impl Reporter for MarkdownReporter {
                     .and_then(|ev| ev.rule_id.as_deref())
                     .map(|r| format!(" | **Rule:** `{r}`"))
                     .unwrap_or_default();
+                let evidence_line = f
+                    .evidence
+                    .as_ref()
+                    .and_then(|ev| ev.snippet.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let truncated: String = compact.chars().take(160).collect();
+                        let safe = truncated.replace('`', "'");
+                        format!("- **Evidence:** `{safe}`\n")
+                    })
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "### [{:?}]{} {} — `{}`\n- **ID:** `{}` | **Source:** `{:?}` | **Category:** `{:?}`{}\n- **Details:** {}\n- **Fix Suggestion:** {}\n\n",
+                    "### [{:?}]{} {} — `{}`\n- **ID:** `{}` | **Source:** `{:?}` | **Category:** `{:?}`{}\n{}- **Details:** {}\n- **Fix Suggestion:** {}\n\n",
                     f.severity,
                     unverified_badge,
                     f.title,
@@ -72,6 +85,7 @@ impl Reporter for MarkdownReporter {
                     f.source,
                     f.category,
                     rule_part,
+                    evidence_line,
                     f.description,
                     f.fix_suggestion
                 ));

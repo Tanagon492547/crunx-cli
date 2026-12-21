@@ -83,7 +83,7 @@ pub struct TestCase {
     pub evidence: Option<Evidence>,
 }
 
-/// JSON Intermediate Report (§4.7) saved alongside `.md` for checkpoints and Phase 4 HTML export.
+/// JSON Intermediate Report (§4.7) saved alongside `.md` for checkpoints and structured tooling.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub job_id: String,
