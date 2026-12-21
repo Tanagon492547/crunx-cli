@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use tokio::net::TcpListener;
 
-use crate::config::machine::resolve_server_token;
+use crate::config::machine::resolve_server_token_detailed;
 use crate::config::{default_machine_config_path, load_machine_config, merge_configs, project::ProjectConfig};
 use crate::hardware::ollama_parallel_advisory;
 use crate::hardware::scanner::scan_hardware;
@@ -43,8 +43,11 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
     );
     let effective = merge_configs(machine_cfg, ProjectConfig::default(), &hw)?;
 
-    // D6: Always require Bearer token from environment variable even on loopback.
-    let expected_token = resolve_server_token(&effective.machine.server)?;
+    // D6: Always require Bearer token from environment variable or ~/.crux/server.token even on loopback.
+    let resolved_token = resolve_server_token_detailed(&effective.machine.server)?;
+    let expected_token = resolved_token.token;
+    let auth_source = resolved_token.source_label;
+    let overrides_file_mismatch = resolved_token.overrides_file_mismatch;
 
     let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
     if !is_loopback {
@@ -65,6 +68,13 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
     let rate_limiter = Arc::new(RateLimiter::new(
         effective.machine.server.rate_limit_per_minute,
     ));
+    let poll_limit = effective
+        .machine
+        .server
+        .rate_limit_per_minute
+        .saturating_mul(4)
+        .max(120);
+    let poll_rate_limiter = Arc::new(RateLimiter::new(poll_limit));
     let resolved_concurrency = effective.resolved_concurrency;
     let parallel_advisory = ollama_parallel_advisory(resolved_concurrency, &effective.machine);
     let state = Arc::new(ServerState {
@@ -72,6 +82,7 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
         effective,
         queue: qm,
         rate_limiter,
+        poll_rate_limiter,
         server_ephemeral: ephemeral,
         ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
     });
@@ -84,8 +95,16 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
 
     if !quiet {
         eprintln!(
-            "[crux serve] Listening on http://{bind_addr} (ephemeral={ephemeral}, concurrency={resolved_concurrency}, auth=Bearer required)"
+            "[crux serve] Listening on http://{bind_addr} (ephemeral={ephemeral}, concurrency={resolved_concurrency}, auth=Bearer via {auth_source})"
         );
+        if overrides_file_mismatch {
+            let env_name = &auth_source
+                .strip_prefix("env:")
+                .unwrap_or("CRUX_SERVER_TOKEN");
+            eprintln!(
+                "[crux serve] WARNING: Environment variable '{env_name}' is overriding ~/.crux/server.token with a DIFFERENT value. Clients using ~/.crux/server.token will get HTTP 401. Clear {env_name} (and restart in a fresh terminal) to use the file token."
+            );
+        }
         if let Some(msg) = parallel_advisory {
             eprintln!("[crux serve] ADVISORY: {msg}");
         }

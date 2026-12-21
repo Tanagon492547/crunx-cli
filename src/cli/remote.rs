@@ -8,7 +8,7 @@ use crate::server::dto::{
     JobStatusResponse, QueueEntry, QueueListResponse, SubmitJobRequest, SubmitJobResponse,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
 pub async fn submit_and_wait(
     server_url: &str,
@@ -84,6 +84,25 @@ pub async fn submit_and_wait(
             .send()
             .await
             .with_context(|| format!("Failed polling job '{}' on {base}", ticket.job_id))?;
+
+        if status_resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait_sec = status_resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(5)
+                .clamp(1, 60);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                continue;
+            }
+            if !quiet {
+                eprintln!("[crux remote] Rate limited (HTTP 429) — retrying in {wait_sec}s...");
+            }
+            tokio::time::sleep(Duration::from_secs(wait_sec).min(remaining)).await;
+            continue;
+        }
 
         if !status_resp.status().is_success() {
             let status = status_resp.status();

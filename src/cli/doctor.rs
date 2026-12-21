@@ -109,10 +109,59 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
         detail: format!("project_id={project_id}, actor={} ({:?})", actor.name, actor.source),
     });
 
-    // 3. Providers (Env Var Secret Check + Reachability)
+    // 3. Remote Host (if configured) & Providers (Env Var Secret Check + Reachability)
     let client = Client::builder().timeout(Duration::from_secs(3)).build()?;
+    let remote_url = effective
+        .machine
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(url) = remote_url {
+        let base = url.trim_end_matches('/');
+        let health_url = format!("{base}/api/health");
+        match client.get(&health_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let ver = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string));
+                let ver_text = ver
+                    .map(|v| format!(" (v{v})"))
+                    .unwrap_or_default();
+                checks.push(CheckItem {
+                    category: "Remote Host",
+                    level: Level::Pass,
+                    detail: format!("ONLINE at {base}{ver_text}"),
+                });
+            }
+            Ok(resp) => checks.push(CheckItem {
+                category: "Remote Host",
+                level: Level::Warn,
+                detail: format!("reachable at {base} (HTTP {})", resp.status()),
+            }),
+            Err(_) => checks.push(CheckItem {
+                category: "Remote Host",
+                level: Level::Fail,
+                detail: format!("OFFLINE at {base} (ensure Host `crux serve` / tunnel is running)"),
+            }),
+        }
+        match crate::config::machine::resolve_client_token(&effective.machine.server) {
+            Ok(_) => checks.push(CheckItem {
+                category: "Remote Auth",
+                level: Level::Pass,
+                detail: "Session/Bearer token configured".to_string(),
+            }),
+            Err(_) => checks.push(CheckItem {
+                category: "Remote Auth",
+                level: Level::Warn,
+                detail: format!("Not logged in — run `crux login {base}`"),
+            }),
+        }
+    }
     for (name, pcfg) in &effective.machine.providers {
-        checks.push(check_provider(&client, name, pcfg).await);
+        checks.push(check_provider(&client, name, pcfg, remote_url.is_some()).await);
     }
 
     // 3b. Smart Routing validation
@@ -220,7 +269,12 @@ fn effective_concurrency_text(cfg: &crate::config::EffectiveConfig) -> usize {
     cfg.resolved_concurrency
 }
 
-async fn check_provider(client: &Client, name: &str, cfg: &ProviderConfig) -> CheckItem {
+async fn check_provider(
+    client: &Client,
+    name: &str,
+    cfg: &ProviderConfig,
+    remote_mode: bool,
+) -> CheckItem {
     // Cloud adapters (Anthropic / Gemini) strictly require `api_key_env`.
     if matches!(cfg.provider_type, ProviderType::Anthropic | ProviderType::Gemini)
         && cfg.api_key_env.is_none()
@@ -264,6 +318,11 @@ async fn check_provider(client: &Client, name: &str, cfg: &ProviderConfig) -> Ch
                 category: "Provider",
                 level: Level::Warn,
                 detail: format!("{name} reachable at {base} (HTTP {}, model={})", resp.status(), cfg.model),
+            },
+            Err(_) if remote_mode => CheckItem {
+                category: "Provider",
+                level: Level::Pass,
+                detail: format!("{name} skipped (Remote Client Mode B active; Host runs LLM)"),
             },
             Err(_) => CheckItem {
                 category: "Provider",

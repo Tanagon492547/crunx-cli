@@ -243,23 +243,51 @@ impl MachineConfig {
     }
 }
 
-/// Resolves mandatory Host Master Token for `crux serve` (env var first, then `~/.crux/server.token`).
-pub fn resolve_server_token(cfg: &ServerConfig) -> Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedServerToken {
+    pub token: String,
+    pub source_label: String,
+    pub overrides_file_mismatch: bool,
+}
+
+/// Resolves mandatory Host Master Token with source metadata for `crux serve`.
+pub fn resolve_server_token_detailed(cfg: &ServerConfig) -> Result<ResolvedServerToken> {
+    let token_path = crate::config::default_server_token_path().ok();
+    resolve_server_token_detailed_with_path(cfg, token_path.as_deref())
+}
+
+fn resolve_server_token_detailed_with_path(
+    cfg: &ServerConfig,
+    token_path: Option<&std::path::Path>,
+) -> Result<ResolvedServerToken> {
     let env_name = &cfg.auth_token_env;
     if let Ok(val) = std::env::var(env_name) {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+            let file_tok = token_path.and_then(crate::config::read_secret_token_file);
+            let overrides_file_mismatch = file_tok.as_deref().is_some_and(|ft| ft != trimmed);
+            return Ok(ResolvedServerToken {
+                token: trimmed.to_string(),
+                source_label: format!("env:{env_name}"),
+                overrides_file_mismatch,
+            });
         }
     }
-    if let Ok(token_path) = crate::config::default_server_token_path() {
-        if let Some(val) = crate::config::read_secret_token_file(&token_path) {
-            return Ok(val);
-        }
+    if let Some(val) = token_path.and_then(crate::config::read_secret_token_file) {
+        return Ok(ResolvedServerToken {
+            token: val,
+            source_label: "file:~/.crux/server.token".to_string(),
+            overrides_file_mismatch: false,
+        });
     }
     bail!(
         "Server auth token missing. Run `crux init` to auto-generate ~/.crux/server.token, or set environment variable '{env_name}'."
     )
+}
+
+/// Resolves mandatory Host Master Token for `crux serve` (env var first, then `~/.crux/server.token`).
+pub fn resolve_server_token(cfg: &ServerConfig) -> Result<String> {
+    resolve_server_token_detailed(cfg).map(|r| r.token)
 }
 
 /// Resolves Client Bearer token: env var -> `~/.crux/session.token` (`crux login`) -> `~/.crux/server.token`.
@@ -292,4 +320,49 @@ fn is_valid_env_var_name(value: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && value.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_server_token_detailed_flags_env_file_mismatch() {
+        const ENV_NAME: &str = "CRUX_TEST_TOKEN_OVERRIDE_012";
+        std::env::remove_var(ENV_NAME);
+
+        let dir = tempdir().unwrap();
+        let token_path = dir.path().join("server.token");
+        fs::write(&token_path, "file_token_value_abc123").unwrap();
+
+        let cfg = ServerConfig {
+            auth_token_env: ENV_NAME.to_string(),
+            ..ServerConfig::default()
+        };
+
+        // 1. File only -> no mismatch
+        let from_file = resolve_server_token_detailed_with_path(&cfg, Some(&token_path)).unwrap();
+        assert_eq!(from_file.token, "file_token_value_abc123");
+        assert_eq!(from_file.source_label, "file:~/.crux/server.token");
+        assert!(!from_file.overrides_file_mismatch);
+
+        // 2. Env differs from file -> overrides_file_mismatch = true
+        std::env::set_var(ENV_NAME, "different_env_token_xyz");
+        let from_env_diff =
+            resolve_server_token_detailed_with_path(&cfg, Some(&token_path)).unwrap();
+        assert_eq!(from_env_diff.token, "different_env_token_xyz");
+        assert_eq!(from_env_diff.source_label, format!("env:{ENV_NAME}"));
+        assert!(from_env_diff.overrides_file_mismatch);
+
+        // 3. Env matches file -> overrides_file_mismatch = false
+        std::env::set_var(ENV_NAME, "file_token_value_abc123");
+        let from_env_same =
+            resolve_server_token_detailed_with_path(&cfg, Some(&token_path)).unwrap();
+        assert_eq!(from_env_same.source_label, format!("env:{ENV_NAME}"));
+        assert!(!from_env_same.overrides_file_mismatch);
+
+        std::env::remove_var(ENV_NAME);
+    }
 }

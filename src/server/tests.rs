@@ -72,11 +72,13 @@ async fn spawn_test_server(
         resolved_concurrency: 1,
     };
 
+    let poll_limit = rate_limit.saturating_mul(4).max(120);
     let state = Arc::new(ServerState {
         expected_token: TEST_TOKEN.to_string(),
         effective,
         queue,
         rate_limiter: Arc::new(RateLimiter::new(rate_limit)),
+        poll_rate_limiter: Arc::new(RateLimiter::new(poll_limit)),
         server_ephemeral: ephemeral,
         ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
     });
@@ -268,6 +270,7 @@ async fn session_login_expiry_and_logout_lifecycle() {
         effective,
         queue: Arc::clone(&queue),
         rate_limiter: Arc::new(RateLimiter::new(30)),
+        poll_rate_limiter: Arc::new(RateLimiter::new(120)),
         server_ephemeral: true,
         ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
     });
@@ -346,4 +349,144 @@ async fn session_login_expiry_and_logout_lifecycle() {
     assert_eq!(exp_resp.status(), StatusCode::UNAUTHORIZED);
     let exp_text = exp_resp.text().await.unwrap();
     assert!(exp_text.to_ascii_lowercase().contains("expired"));
+}
+
+#[tokio::test]
+async fn remote_poll_recovers_from_http_429_retry_after() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        // 1. POST /api/jobs -> 202 Accepted
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = s1.read(&mut buf).await;
+        let submit_body = serde_json::json!({
+            "status": "queued",
+            "job_id": "job-429-test",
+            "position": 1,
+            "ahead_actors": [],
+            "estimated_wait_sec": 2,
+            "micro_tasks": 1
+        })
+        .to_string();
+        let r1 = format!(
+            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            submit_body.len(),
+            submit_body
+        );
+        let _ = s1.write_all(r1.as_bytes()).await;
+
+        // 2. First GET /api/jobs/job-429-test -> 429 Too Many Requests + Retry-After: 1
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = s2.read(&mut buf).await;
+        let rl_body = r#"{"error":"Rate limit exceeded","retry_after_sec":1}"#;
+        let r2 = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rl_body.len(),
+            rl_body
+        );
+        let _ = s2.write_all(r2.as_bytes()).await;
+
+        // 3. Second GET /api/jobs/job-429-test -> 200 OK completed with ScanReport
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let _ = s3.read(&mut buf).await;
+        let done_body = serde_json::json!({
+            "job_id": "job-429-test",
+            "project_id": "proj-a",
+            "actor": "alice",
+            "status": "completed",
+            "current_step": "done",
+            "completed_chunks": 1,
+            "total_chunks": 1,
+            "report": {
+                "job_id": "job-429-test",
+                "project_id": "proj-a",
+                "actor": "alice",
+                "project_name": "demo",
+                "target_scope": "src/app.rs",
+                "model": "mock:7b",
+                "created_at": "2026-12-21T00:00:00Z",
+                "duration_ms": 1200,
+                "token_stats": {
+                    "raw_context_tokens": 10,
+                    "prompt_tokens": 8,
+                    "completion_tokens": 4,
+                    "distill_saved_tokens": 2,
+                    "provider_mode": "local",
+                    "estimated_cloud_tokens_saved": 8
+                },
+                "findings": [],
+                "test_cases": []
+            }
+        })
+        .to_string();
+        let r3 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            done_body.len(),
+            done_body
+        );
+        let _ = s3.write_all(r3.as_bytes()).await;
+    });
+
+    let base = format!("http://{addr}");
+    let req = sample_req("proj-a", "alice", "fn ok() {}");
+    let report = crate::cli::remote::submit_and_wait(&base, TEST_TOKEN, &req, 30, true)
+        .await
+        .expect("submit_and_wait should recover from HTTP 429 Retry-After");
+    assert_eq!(report.job_id, "job-429-test");
+    server_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn poll_rate_limiter_allows_frequent_status_checks_without_starving_submit() {
+    let dir = tempdir().unwrap();
+    let (llm_url, _llm) = spawn_mock_llm().await;
+    let (base, _) = spawn_test_server(dir.path(), llm_url, 2, 1, true).await;
+    let client = Client::new();
+
+    // Consumes 1 of 2 from general rate_limiter
+    let submit = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&sample_req("proj-a", "alice", "fn ok() {}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), StatusCode::ACCEPTED);
+    let ticket: SubmitJobResponse = submit.json().await.unwrap();
+
+    // 10 consecutive status polls must all succeed (using dedicated poll_rate_limiter)
+    for _ in 0..10 {
+        let r = client
+            .get(format!(
+                "{base}/api/jobs/{}?project_id=proj-a&actor=alice",
+                ticket.job_id
+            ))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            matches!(r.status(), StatusCode::OK | StatusCode::GONE),
+            "unexpected status during polling: {}",
+            r.status()
+        );
+    }
+
+    // General rate_limiter still enforces limit=2 (1 submit + 1 queue = 2 OK, next = 429)
+    let q1 = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q1.status(), StatusCode::OK);
+    let q2 = client
+        .get(format!("{base}/api/queue"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q2.status(), StatusCode::TOO_MANY_REQUESTS);
 }

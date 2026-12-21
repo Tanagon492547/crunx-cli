@@ -34,6 +34,7 @@ pub struct ServerState {
     pub effective: EffectiveConfig,
     pub queue: Arc<QueueManager>,
     pub rate_limiter: Arc<RateLimiter>,
+    pub poll_rate_limiter: Arc<RateLimiter>,
     pub server_ephemeral: bool,
     /// Ephemeral reports held strictly in RAM until fetched once (`Some` -> `take()` -> `None` => 410 Gone).
     pub ephemeral_reports: Arc<Mutex<HashMap<String, Option<ScanReport>>>>,
@@ -342,7 +343,7 @@ pub async fn get_job_status(
     if let Err(err) = authorize_and_limit_with_sessions(
         &state.expected_token,
         &state.queue,
-        &state.rate_limiter,
+        &state.poll_rate_limiter,
         &headers,
         peer_hint(&headers),
     ) {
