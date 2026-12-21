@@ -1,0 +1,54 @@
+# CRUX Machine Config — Example Template
+# Copy to ~/.crux/config.toml (LOCAL ONLY — never commit your real config.toml).
+# API keys and server tokens MUST live in environment variables (`api_key_env` / `auth_token_env`).
+
+# Optional: set to switch `crux scan` and `crux queue` into Remote Mode B.
+# server_url = "http://127.0.0.1:4815"
+
+[hardware]
+# "auto" calculates safe concurrency from RAM + GPU VRAM headroom (1 on 4GB VRAM, up to 5 on high-spec GPUs).
+max_concurrency = "auto"
+vram_headroom_mb = 768
+ram_headroom_percent = 20
+
+[queue]
+db_path = "~/.crux/queue.db"
+reports_dir = "~/.crux/reports"
+retention_days = 7
+max_chunks_per_job = 15
+job_timeout_sec = 900
+show_actor_names = true
+
+[budget]
+default_context_tokens = 6144
+max_output_tokens = 1536
+
+[mcp]
+confirm_on_cloud_provider = true
+confirm_chunks_threshold = 8
+stale_state_days = 7
+
+[server]
+auth_token_env = "CRUX_SERVER_TOKEN"
+rate_limit_per_minute = 30
+max_request_mb = 2
+
+[providers.local_main]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:7b"
+
+[providers.claude_deep]
+type = "anthropic"
+model = "claude-sonnet-4-20250514"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.gemini_fast]
+type = "gemini"
+model = "gemini-2.5-flash"
+api_key_env = "GEMINI_API_KEY"
+
+[routing]
+summarize = "local_main"
+scan = "local_main"
+deep_audit = "claude_deep"

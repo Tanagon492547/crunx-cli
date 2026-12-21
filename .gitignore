@@ -19,6 +19,7 @@ docs-state-work/
 reports/
 *.crux-report.md
 *.crux-report.json
+*.crux-report.html
 
 # OS & editor clutter
 .DS_Store

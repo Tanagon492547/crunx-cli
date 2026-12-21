@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Self-Hosted Local AI Gateway & State-Driven DevSecOps Orchestrator"
 license = "MIT"
+readme = "README.md"
+keywords = ["cli", "devsecops", "mcp", "llm", "security"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "crux"
@@ -37,3 +40,8 @@ tree-sitter-typescript = "0.23"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

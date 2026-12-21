@@ -1,0 +1,23 @@
+# CRUX Project Config — Example Template
+# Copy to `.crux.toml` at your repository root (safe to share with your team).
+
+[project]
+name = "my-service"
+state_files = ["PROJECT-STATE.md", "CLAUDE.md"]
+state_budget_tokens = 1200
+# Optional override — must remain outside the Git repo or explicitly ignored by .gitignore (UE-06).
+# reports_dir = "~/.crux/reports"
+
+[identity]
+lane_file = ".lane"
+rule_regex = "lane\\s+([a-zA-Z0-9_-]+)"
+
+[graph]
+max_hops = 2
+ignore = ["target/", "node_modules/", "dist/", "build/"]
+
+[scanners]
+enabled = ["semgrep", "gitleaks", "osv"]
+# Set true (or env CRUX_OFFLINE=1) to disable OSV.dev lockfile batch fallback when offline.
+cve_offline_only = false
+redact_patterns = []

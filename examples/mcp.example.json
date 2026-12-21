@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "crux": {
+      "command": "crux",
+      "args": [
+        "mcp",
+        "--root",
+        "/path/to/your/project"
+      ]
+    }
+  }
+}
