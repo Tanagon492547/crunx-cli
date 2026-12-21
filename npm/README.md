@@ -24,6 +24,9 @@ crux serve --host 0.0.0.0 --ephemeral
 # Client PC (web-style session login)
 crux login http://<HOST_IP>:4815
 crux scan --diff
+
+# Upgraded GPU/RAM?
+crux init --rescan-hardware
 ```
 
 Run `crux help` or `crux doctor` anytime. Full documentation & security policy:

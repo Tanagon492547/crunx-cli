@@ -13,6 +13,7 @@
 > - **เครื่องเดียว (Standalone):** `crux init` → `crux scan --diff`
 > - **เครื่องแม่ (Host Server):** `crux init` *(สุ่มรหัสให้เอง)* → `crux serve --host 0.0.0.0 --ephemeral`
 > - **เครื่องลูก (Client PC):** `crux login http://<HOST_IP>:4815` → `crux scan --diff`
+> - **อัปเกรดการ์ดจอ/RAM?:** `crux init --rescan-hardware`
 > - **งงหรือติดขั้นตอน?** พิมพ์ **`crux help`** หรือ **`crux doctor`** ได้ตลอดเวลา
 
 ---
@@ -23,10 +24,10 @@ CRUX cuts recurring LLM token spend on security reviews, test-case generation, a
 
 ### Core Pillars
 
-- **Frugal-First, Scale-Anywhere:** Runs safely on a 4 GB VRAM laptop (single FIFO queue with anti-deadlock slot 0) and scales to 2–5 concurrent workers on higher-spec GPUs via `DynamicResourceGuard` (live RAM/VRAM pre-flight checks with 1s probe caching).
-- **0-Token First & Evidence-Backed:** Distills project state docs, extracts 5-language `tree-sitter` AST skeletons (Rust, TS/TSX, JS, Python, Go), runs `semgrep`/`gitleaks`/`osv` (with built-in lockfile + OSV.dev fallback), and verifies LLM citations on disk (`[UNVERIFIED]` badge when AI hallucinates).
+- **Frugal-First, Scale-Anywhere:** Runs safely on a 4 GB VRAM laptop (single FIFO queue with anti-deadlock slot 0) and scales to 2–5 concurrent workers on higher-spec GPUs via `DynamicResourceGuard` (live RAM/VRAM pre-flight checks with 1s probe caching). `crux init` auto-tunes `ram_headroom_percent` and `timeout_sec` (`600s` local default, editable in `~/.crux/config.toml`; re-tune anytime with `crux init --rescan-hardware`), backed by 4-layer large-scan timeout resilience (activity-based server reclaim, sliding client progress deadline, chunk retry with partial report preservation, and `max_chunks_per_job = 30`).
+- **0-Token First & Evidence-Backed:** Distills project state docs, extracts 5-language `tree-sitter` AST skeletons (Rust, TS/TSX, JS, Python, Go) plus 18 extended source extensions (`.vue`, `.svelte`, `.astro`, `.php`, `.java`, `.kt`, `.kts`, `.cs`, `.dart`, `.rb`, `.swift`, `.c`, `.cc`, `.cpp`, `.h`, `.hpp`, `.sql`, `.sh`), auto-ignores generated/declaration files (`**/*.gen.{ts,js}`, `**/*.generated.{ts,js}`, `**/*.d.ts`), runs `semgrep`/`gitleaks`/`osv` (with built-in lockfile + OSV.dev fallback), and verifies LLM citations on disk with 2-pass auto-line relocation (`[UNVERIFIED]` badge when AI hallucinates).
 - **Provider-Agnostic Smart Routing:** Route `summarize`, `scan`, and `deep-audit` independently across local OpenAI-compatible servers, Anthropic (`x-api-key`), and Gemini (`x-goog-api-key` header only).
-- **Multi-Interface & Zero-Leak Isolation:** One Rust core powering CLI (`crux`), Async MCP `stdio` server (`crux mcp` with 3-Layer Guardrails `UE-01`–`UE-07`), and a Zero-Retention Team HTTP daemon (`crux serve` with Bearer auth, rate limiting, and `--ephemeral` single-read mode).
+- **Multi-Interface & Zero-Leak Isolation:** One Rust core powering CLI (`crux`), Async MCP `stdio` server (`crux mcp` with 3-Layer Guardrails `UE-01`–`UE-07`, Remote Host `server_url` support, and actionable `"guidance"` in `get_scan_status`), and a Zero-Retention Team HTTP daemon (`crux serve` with Bearer auth, dedicated poll rate limiter, and `--ephemeral` single-read mode).
 
 ### How It Works
 
@@ -129,7 +130,7 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 
 | Command | Description |
 | :--- | :--- |
-| `crux init [--force] [--rotate-token]` | Scan CPU/RAM/GPU VRAM, initialize `~/.crux/config.toml`, and auto-generate `~/.crux/server.token`. |
+| `crux init [--force] [--rotate-token] [--rescan-hardware]` | Scan CPU/RAM/GPU VRAM, auto-tune `ram_headroom_percent` & `timeout_sec`, initialize `~/.crux/config.toml`, and auto-generate `~/.crux/server.token`. Use `--rescan-hardware` to refresh tuning only without touching models, routing, or Host key. |
 | `crux login <SERVER_URL>` | Log in to a remote CRUX Host, receive a session token (`session_ttl_days`), and save it automatically (`~/.crux/session.token`). |
 | `crux logout` | Revoke the active remote session and reset `server_url`. |
 | `crux doctor` | Run diagnostics: hardware, live Pre-Flight RAM/VRAM, config/secret rules, routing, provider reachability, `UE-06` hygiene, SQLite queue, and static/CVE scanners. |
@@ -139,8 +140,8 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 | `crux cancel <JOB_ID>` | Cancel a queued or running job. |
 | `crux report [latest\|JOB_ID]` | Read isolated `.md` / `.json` reports (token-efficient Markdown, with on-demand `.json` → `.md` conversion at 0 tokens). |
 | `crux stats` | View Token Ledger savings (`--me`, `--leaderboard`, `--days <N\|all>`, `--all`). |
-| `crux serve` | Start the self-hosted Team HTTP daemon (`--host`, `--port`, `--ephemeral`; requires `CRUX_SERVER_TOKEN`). |
-| `crux mcp` | Start the async MCP server over `stdio` (strictly silent `stdout` for non-JSON-RPC). |
+| `crux serve` | Start the self-hosted Team HTTP daemon (`--host`, `--port`, `--ephemeral`; uses `~/.crux/server.token` or env `CRUX_SERVER_TOKEN`, with dedicated poll rate limiter). |
+| `crux mcp` | Start the async MCP server over `stdio` (strictly silent `stdout` for non-JSON-RPC; supports Remote Host `server_url` and returns actionable `"guidance"` in `get_scan_status`). |
 
 ### Configuration, Smart Routing, MCP & Team Daemon
 
@@ -340,8 +341,10 @@ export GEMINI_API_KEY="<your-gemini-key>"
 **Tools ที่เปิดให้ AI Agent เรียกใช้ (4 ตัว):**
 1. `get_project_brief` (0 Token) — ย่อ state docs, ดึง invariants และเช็ก state drift
 2. `start_scan` — ส่งงานสแกนแบบ async คืน `job_id` + บัตรคิวทันที (ไม่ติด Timeout)
-3. `get_scan_status` — ติดตามความคืบหน้า (ล็อกเฉพาะ `project_id` + `actor` เดียวกัน)
+3. `get_scan_status` — ติดตามความคืบหน้า (ล็อกเฉพาะ `project_id` + `actor` เดียวกัน) พร้อมแนบฟิลด์ `"guidance"` แนะนำวิธีแก้เมื่อ `failed` หรือ `waiting_resources`
 4. `get_report` — ดึงรายงาน `.md` หรือ `.json` (ล็อกสิทธิ์ข้ามโปรเจกต์/ข้ามผู้ใช้)
+
+> **โหมดเครื่องลูกผ่าน MCP:** หากเครื่องลูกทำ `crux login <HOST_URL>` ไว้แล้ว ตัว `crux mcp` จะส่งงานสแกนไปให้เครื่องแม่ประมวลผลผ่าน `server_url` ให้อัตโนมัติ (เหมาะสำหรับ Cursor / Claude Code / Antigravity บนเครื่องที่ไม่มี GPU)
 
 **ด่านดักความผิดพลาดอัตโนมัติ (`UE-01`–`UE-07`):**
 - `UE-01` เปิดผิดโฟลเดอร์ (ไม่มี `.git`) → เตือนยืนยันพร้อมลิสต์ repo ย่อย
@@ -361,7 +364,7 @@ export GEMINI_API_KEY="<your-gemini-key>"
 crux init                                     # สร้าง config + สุ่ม Host Passphrase ลง ~/.crux/server.token ให้อัตโนมัติ
 crux serve --host 0.0.0.0 --port 4815 --ephemeral
 ```
-*(หากต้องการเปลี่ยนรหัส Host ใหม่ ให้รัน `crux init --rotate-token`)*
+*(หากต้องการเปลี่ยนรหัส Host ใหม่ ให้รัน `crux init --rotate-token` หรือหากอัปเกรดการ์ดจอ/RAM ให้รัน `crux init --rescan-hardware` เพื่อจูนค่าใหม่โดยไม่กระทบโมเดล `[routing]` หรือ `server.token` เดิม)*
 
 > **ข้อแนะนำสำหรับ Server สเปกสูง (`concurrency > 1`):**
 > ตั้ง `OLLAMA_NUM_PARALLEL=<จำนวนคิว>` บนเครื่องที่รัน Ollama เพื่อให้ทำงานขนานกันจริง (คำสั่ง `crux doctor` และ `crux serve` จะแจ้งเตือนให้หากยังไม่ได้ตั้ง)
@@ -385,11 +388,12 @@ crux login http://<IP_เครื่องแม่>:4815
 | อาการ / ข้อความแจ้งเตือน | วิธีแก้ |
 | :--- | :--- |
 | `crux doctor` แจ้ง `local_main OFFLINE` | เปิด Ollama (`ollama serve`) และตรวจว่ามีโมเดลตรงกับ config (`ollama list`) |
-| `Server auth token missing: CRUX_SERVER_TOKEN` | ตั้ง env var `CRUX_SERVER_TOKEN` ก่อนรัน `crux serve` หรือโหมด Remote CLI |
+| `Server auth token missing` | รัน `crux init` เพื่อสุ่ม `~/.crux/server.token` ให้อัตโนมัติ (หรือตั้ง env var `CRUX_SERVER_TOKEN`) |
+| `provider_timeout` / `provider_unreachable` | เพิ่ม `timeout_sec` ใน Host `~/.crux/config.toml` (ค่าเริ่มต้น local `600s`), ลดขอบเขตด้วย `--focus security` หรือตรวจว่า `ollama serve` ทำงานอยู่บนเครื่องแม่ |
 | `UE-06 Zero-Leak Guard: reports_dir is inside Git repository` | เปลี่ยน `reports_dir` ไปนอก repo (ค่าเริ่มต้น `~/.crux/reports`) หรือเพิ่มลง `.gitignore` |
 | เจอป้าย `` `[UNVERIFIED]` `` ในรายงาน | ปกติของ 0-Token Receipt Verifier — AI อ้างบรรทัดหรือ snippet ไม่ตรงไฟล์จริงบนดิสก์ ให้กดเช็กจุดนั้นด้วยตนเองก่อนเชื่อ |
 | ต้องการใช้งานแบบออฟไลน์ 100% (ไม่ยิง OSV.dev API) | ตั้ง env `CRUX_OFFLINE=1` หรือใส่ `cve_offline_only = true` ใน `.crux.toml` |
-| สถานะคิวค้างที่ `waiting_resources` | `DynamicResourceGuard` ชะลอการเปิดคิวใหม่ชั่วคราวเพราะ RAM หรือ VRAM ว่างต่ำกว่า headroom — รอสักครู่ระบบจะดึงงานต่อให้อัตโนมัติ |
+| สถานะคิวค้างที่ `waiting_resources (...)` | `DynamicResourceGuard` ชะลอคิวชั่วคราวพร้อมแจ้งเหตุผล RAM/VRAM จริง — ปิดโปรแกรมหนัก, รัน `crux init --rescan-hardware` หรือลด `ram_headroom_percent` ใน `~/.crux/config.toml` |
 
 ---
 
