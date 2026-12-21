@@ -10,6 +10,8 @@ use crate::mcp::tools::McpContext;
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 
+static CRUX_HOME_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn setup_isolated_crux_home(dir: &Path, cloud_provider: bool, confirm_threshold: usize) {
     let reports = dir.join("reports").to_string_lossy().replace('\\', "/");
     let db = dir.join("queue.db").to_string_lossy().replace('\\', "/");
@@ -85,6 +87,7 @@ async fn handles_initialize_and_lists_exact_four_tools() {
 
 #[tokio::test]
 async fn guardrails_cover_normal_ue01_ue02_ue04_and_ue07() {
+    let _guard = CRUX_HOME_TEST_LOCK.lock().await;
     let outer = tempdir().unwrap();
     let crux_home = outer.path().join("crux-home");
     fs::create_dir_all(&crux_home).unwrap();
@@ -186,4 +189,82 @@ async fn guardrails_cover_normal_ue01_ue02_ue04_and_ue07() {
     let r_cloud = parse_tool_payload(&handle_rpc_line(&ctx_ok, &cloud_req).await.unwrap());
     assert_eq!(r_cloud["status"], "CONFIRMATION_REQUIRED");
     assert!(r_cloud["codes"].as_array().unwrap().contains(&json!("UE-04")));
+}
+
+#[tokio::test]
+async fn smart_routing_triggers_ue04_only_when_deep_audit_uses_cloud() {
+    let _guard = CRUX_HOME_TEST_LOCK.lock().await;
+    let outer = tempdir().unwrap();
+    let crux_home = outer.path().join("crux-home");
+    fs::create_dir_all(&crux_home).unwrap();
+    let reports = crux_home.join("reports").to_string_lossy().replace('\\', "/");
+    let db = crux_home.join("queue.db").to_string_lossy().replace('\\', "/");
+    let toml = format!(
+        r#"
+[hardware]
+max_concurrency = 1
+
+[queue]
+db_path = "{db}"
+reports_dir = "{reports}"
+max_chunks_per_job = 15
+
+[mcp]
+confirm_on_cloud_provider = true
+confirm_chunks_threshold = 8
+stale_state_days = 7
+
+[providers.local_main]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:7b"
+
+[providers.claude_deep]
+type = "anthropic"
+model = "claude-sonnet-4-20250514"
+api_key_env = "CRUX_TEST_MCP_CLOUD_KEY"
+
+[routing]
+summarize = "local_main"
+scan = "local_main"
+deep_audit = "claude_deep"
+"#
+    );
+    fs::write(crux_home.join("config.toml"), toml).unwrap();
+    std::env::set_var("CRUX_HOME", &crux_home);
+
+    let repo = outer.path().join("route-repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/app.rs"), "pub fn run() {}\n").unwrap();
+
+    let ctx = McpContext {
+        root: Some(repo),
+        actor: Some("athen".to_string()),
+        spawn_workers: false,
+    };
+
+    // Default route (`scan`) points to Local -> QUEUED immediately
+    let local_req = json!({
+        "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+        "params": { "name": "start_scan", "arguments": { "target": "src/app.rs" } }
+    })
+    .to_string();
+    let r_local = parse_tool_payload(&handle_rpc_line(&ctx, &local_req).await.unwrap());
+    assert_eq!(r_local["status"], "QUEUED");
+
+    // `route: "deep-audit"` points to Anthropic Cloud -> CONFIRMATION_REQUIRED (UE-04)
+    let deep_req = json!({
+        "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+        "params": {
+            "name": "start_scan",
+            "arguments": { "target": "src/app.rs", "route": "deep-audit" }
+        }
+    })
+    .to_string();
+    let r_deep = parse_tool_payload(&handle_rpc_line(&ctx, &deep_req).await.unwrap());
+    assert_eq!(r_deep["status"], "CONFIRMATION_REQUIRED");
+    assert!(r_deep["codes"].as_array().unwrap().contains(&json!("UE-04")));
+    assert_eq!(r_deep["dry_run"]["route"], "deep-audit");
+    assert_eq!(r_deep["dry_run"]["provider"], "claude_deep");
 }

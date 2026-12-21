@@ -10,6 +10,7 @@ use crate::config::load_effective_for_root;
 use crate::config::machine::{ProviderConfig, ProviderType};
 use crate::hardware::scanner::scan_hardware_default;
 use crate::identity::{compute_project_id, resolve_actor};
+use crate::providers::routing::{resolve_route, RoutingRole};
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{ensure_safe_reports_dir, find_stray_reports_in_repo};
 use crate::scanners::{probe_scanners, ScannerStatus};
@@ -82,6 +83,9 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
     for (name, pcfg) in &effective.machine.providers {
         checks.push(check_provider(&client, name, pcfg).await);
     }
+
+    // 3b. Smart Routing validation
+    checks.push(check_routing(&effective.machine));
 
     // 4. Zero-Leak Reporting & Writability (UE-06)
     match ensure_safe_reports_dir(&effective.reports_dir, &project_root) {
@@ -186,6 +190,20 @@ fn effective_concurrency_text(cfg: &crate::config::EffectiveConfig) -> usize {
 }
 
 async fn check_provider(client: &Client, name: &str, cfg: &ProviderConfig) -> CheckItem {
+    // Cloud adapters (Anthropic / Gemini) strictly require `api_key_env`.
+    if matches!(cfg.provider_type, ProviderType::Anthropic | ProviderType::Gemini)
+        && cfg.api_key_env.is_none()
+    {
+        return CheckItem {
+            category: "Provider",
+            level: Level::Warn,
+            detail: format!(
+                "{name} ({:?}, model={}): `api_key_env` is required for this Cloud adapter",
+                cfg.provider_type, cfg.model
+            ),
+        };
+    }
+
     // Secret Shield: only inspect presence of env var; NEVER print its value.
     if let Some(ref env_var) = cfg.api_key_env {
         let is_set = std::env::var(env_var).is_ok_and(|v| !v.trim().is_empty());
@@ -232,6 +250,40 @@ async fn check_provider(client: &Client, name: &str, cfg: &ProviderConfig) -> Ch
             category: "Provider",
             level: Level::Pass,
             detail: format!("{name} ({:?}, model={}, {key_note})", cfg.provider_type, cfg.model),
+        }
+    }
+}
+
+fn check_routing(machine: &crate::config::machine::MachineConfig) -> CheckItem {
+    let roles = [
+        RoutingRole::Summarize,
+        RoutingRole::Scan,
+        RoutingRole::DeepAudit,
+    ];
+    let mut parts = Vec::new();
+    let mut missing = Vec::new();
+    for role in roles {
+        match resolve_route(machine, role) {
+            Ok(r) => parts.push(format!(
+                "{}={} ({})",
+                role.as_str(),
+                r.provider_name,
+                if r.is_cloud { "Cloud" } else { "Local" }
+            )),
+            Err(err) => missing.push(err.to_string()),
+        }
+    }
+    if missing.is_empty() {
+        CheckItem {
+            category: "Routing",
+            level: Level::Pass,
+            detail: parts.join(", "),
+        }
+    } else {
+        CheckItem {
+            category: "Routing",
+            level: Level::Fail,
+            detail: missing.join("; "),
         }
     }
 }

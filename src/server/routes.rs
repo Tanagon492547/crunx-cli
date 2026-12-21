@@ -17,6 +17,7 @@ use crate::core::graph::{DependencyGraph, GraphNode};
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
 use crate::core::orchestrator::plan_micro_tasks;
 use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
+use crate::providers::routing::RoutingRole;
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::resolve_report_path;
@@ -81,6 +82,7 @@ pub async fn submit_job(
     }
 
     let focus = ScanFocus::parse_lenient(Some(&req.focus));
+    let route = RoutingRole::parse_lenient(req.route.as_deref());
     let brief = DistilledBrief {
         content: req.brief_content,
         raw_tokens: req.brief_raw_tokens,
@@ -166,6 +168,7 @@ pub async fn submit_job(
                     actor: req.actor,
                     target_scope: req.target_scope,
                     focus,
+                    route,
                     ephemeral: is_ephemeral,
                     brief,
                     graph,

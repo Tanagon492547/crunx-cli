@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::providers::routing::RoutingRole;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "crux",
@@ -99,6 +101,14 @@ pub enum Commands {
         /// Focus micro-tasking prompts on a specific area
         #[arg(long, value_enum, default_value_t = ScanFocus::All)]
         focus: ScanFocus,
+
+        /// Model routing role from [routing]
+        #[arg(long, value_enum, default_value_t = RoutingRole::Scan)]
+        route: RoutingRole,
+
+        /// Shorthand for --route deep-audit
+        #[arg(long)]
+        deep: bool,
 
         /// Report output format
         #[arg(long, value_enum, default_value_t = ReportFormat::Md)]
@@ -190,14 +200,18 @@ pub async fn run(cli: Cli) -> Result<()> {
             diff,
             dry_run,
             focus,
+            route,
+            deep,
             format,
             ephemeral,
         } => {
+            let resolved_route = if deep { RoutingRole::DeepAudit } else { route };
             scan::execute(scan::ScanOptions {
                 target,
                 diff,
                 dry_run,
                 focus,
+                route: resolved_route,
                 format,
                 ephemeral,
                 quiet: cli.quiet,
@@ -294,12 +308,32 @@ mod tests {
         assert!(cli.quiet);
         assert_eq!(cli.actor.as_deref(), Some("athen"));
         assert_eq!(cli.root, Some(PathBuf::from(".")));
-        match cli.command {
-            Commands::Scan { dry_run, focus, format, .. } => {
-                assert!(dry_run);
-                assert_eq!(focus, ScanFocus::All);
-                assert_eq!(format, ReportFormat::Md);
+            match cli.command {
+                Commands::Scan { dry_run, focus, route, deep, format, .. } => {
+                    assert!(dry_run);
+                    assert_eq!(focus, ScanFocus::All);
+                    assert_eq!(route, RoutingRole::Scan);
+                    assert!(!deep);
+                    assert_eq!(format, ReportFormat::Md);
+                }
+                other => panic!("expected Scan command, got {:?}", other),
             }
+        }
+
+    #[test]
+    fn parses_route_and_deep_flags() {
+        let cli_route = Cli::try_parse_from(["crux", "scan", "--route", "deep-audit"]).unwrap();
+        match cli_route.command {
+            Commands::Scan { route, deep, .. } => {
+                assert_eq!(route, RoutingRole::DeepAudit);
+                assert!(!deep);
+            }
+            other => panic!("expected Scan command, got {:?}", other),
+        }
+
+        let cli_deep = Cli::try_parse_from(["crux", "scan", "--deep"]).unwrap();
+        match cli_deep.command {
+            Commands::Scan { deep, .. } => assert!(deep),
             other => panic!("expected Scan command, got {:?}", other),
         }
     }

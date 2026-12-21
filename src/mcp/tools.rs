@@ -18,6 +18,7 @@ use crate::mcp::guardrails::{
     GuardrailDecision, GuardrailInput,
 };
 use crate::mcp::protocol::wrap_tool_json;
+use crate::providers::routing::RoutingRole;
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::resolve_report_path;
@@ -48,6 +49,8 @@ struct StartScanArgs {
     diff: bool,
     #[serde(default)]
     focus: Option<String>,
+    #[serde(default)]
+    route: Option<String>,
     #[serde(default)]
     confirmed: bool,
     #[serde(default)]
@@ -158,6 +161,7 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
     }
 
     let focus = ScanFocus::parse_lenient(args.focus.as_deref());
+    let route = RoutingRole::parse_lenient(args.route.as_deref());
     let project_id = compute_project_id(&project_root);
     let actor = resolve_actor(ctx.actor.as_deref(), &project_root, &effective.project);
     let brief = match distill_state_files(&project_root, &effective.project) {
@@ -191,6 +195,7 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
         target: args.target.as_deref(),
         diff: args.diff,
         focus,
+        route,
         ephemeral: args.ephemeral,
         confirmed: args.confirmed,
         dry_run_token: args.dry_run_token.as_deref(),
@@ -280,6 +285,7 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
             target_scope,
             target_path,
             focus,
+            route,
             ephemeral: args.ephemeral,
             effective,
             brief,
@@ -412,6 +418,7 @@ struct BackgroundScanJob {
     target_scope: String,
     target_path: Option<PathBuf>,
     focus: ScanFocus,
+    route: RoutingRole,
     ephemeral: bool,
     effective: EffectiveConfig,
     brief: DistilledBrief,
@@ -443,6 +450,7 @@ fn spawn_background_scan(job: BackgroundScanJob) {
                 actor: job.actor,
                 target_scope: job.target_scope,
                 focus: job.focus,
+                route: job.route,
                 ephemeral: job.ephemeral,
                 brief: job.brief,
                 graph: job.graph,

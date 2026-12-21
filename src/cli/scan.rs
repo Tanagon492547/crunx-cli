@@ -18,6 +18,7 @@ use crate::core::orchestrator::{plan_micro_tasks, MicroTaskPlan};
 use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
 use crate::core::verifier::verify_receipts;
 use crate::identity::{compute_project_id, resolve_actor};
+use crate::providers::routing::{resolve_route, RoutingRole};
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{ensure_safe_reports_dir, write_isolated_report};
@@ -31,6 +32,7 @@ pub struct ScanOptions {
     pub diff: bool,
     pub dry_run: bool,
     pub focus: ScanFocus,
+    pub route: RoutingRole,
     pub format: ReportFormat,
     pub ephemeral: bool,
     pub quiet: bool,
@@ -65,11 +67,22 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
     let plan = plan_micro_tasks(&brief, &invariants, &[], &graph, opts.focus, budget);
 
     if opts.dry_run {
+        let route_summary = match resolve_route(&effective.machine, opts.route) {
+            Ok(r) => format!(
+                "{} -> {} ({}, {})",
+                r.role.as_str(),
+                r.provider_name,
+                r.config.model,
+                if r.is_cloud { "Cloud" } else { "Local" }
+            ),
+            Err(err) => format!("{} -> ERROR: {err}", opts.route.as_str()),
+        };
         print_dry_run_summary(
             &opts,
             &project_id,
             &actor.name,
             &format!("{:?}", actor.source),
+            &route_summary,
             &brief,
             invariants.len(),
             &drift.status,
@@ -116,6 +129,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
             project_name,
             target_scope,
             focus: opts.focus.as_str().to_string(),
+            route: Some(opts.route.as_str().to_string()),
             ephemeral: opts.ephemeral,
             brief_content: brief.content,
             brief_raw_tokens: brief.raw_tokens,
@@ -189,6 +203,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                 actor: actor.name,
                 target_scope,
                 focus: opts.focus,
+                route: opts.route,
                 ephemeral: opts.ephemeral,
                 brief,
                 graph,
@@ -234,6 +249,7 @@ fn print_dry_run_summary(
     project_id: &str,
     actor_name: &str,
     actor_source: &str,
+    route_summary: &str,
     brief: &DistilledBrief,
     invariants_count: usize,
     drift_status: &DriftStatus,
@@ -255,6 +271,7 @@ fn print_dry_run_summary(
     println!("{}", "CRUX Dry-Run (0 Token)".bold().cyan());
     println!("  Project ID : {}", project_id);
     println!("  Actor      : {} ({})", actor_name, actor_source);
+    println!("  Route      : {}", route_summary);
     println!(
         "  Focus      : {:?} | Format: {:?} | Ephemeral: {}",
         opts.focus, opts.format, opts.ephemeral

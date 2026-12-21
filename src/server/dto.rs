@@ -21,6 +21,8 @@ pub struct SubmitJobRequest {
     pub target_scope: String,
     pub focus: String,
     #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
     pub ephemeral: bool,
     pub brief_content: String,
     pub brief_raw_tokens: usize,

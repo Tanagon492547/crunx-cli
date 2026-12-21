@@ -9,7 +9,7 @@ use crate::config::EffectiveConfig;
 use crate::core::distiller::DistilledBrief;
 use crate::core::graph::DependencyGraph;
 use crate::core::orchestrator::{compute_token_stats, run_hybrid_scan, OrchestratorInput};
-use crate::providers::build_provider;
+use crate::providers::routing::{build_provider_for_role, RoutingRole};
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{write_isolated_report, SavedReportPaths};
 use crate::reporters::markdown::MarkdownReporter;
@@ -24,6 +24,7 @@ pub struct ScanJobSpec {
     pub actor: String,
     pub target_scope: String,
     pub focus: ScanFocus,
+    pub route: RoutingRole,
     pub ephemeral: bool,
     pub brief: DistilledBrief,
     pub graph: DependencyGraph,
@@ -54,19 +55,8 @@ pub async fn execute_scan_job(
         qm.acquire_turn(&spec.job_id, &guard, timeout).await?;
     }
 
-    let provider_key = &effective.machine.routing.scan;
-    let provider_cfg = match effective.machine.providers.get(provider_key) {
-        Some(cfg) => cfg,
-        None => {
-            if let Some(qm) = queue {
-                let _ = qm.mark_failed(&spec.job_id, "missing_provider");
-            }
-            anyhow::bail!("Routing provider '{provider_key}' not found in config.toml");
-        }
-    };
-    let is_cloud = provider_cfg.api_key_env.is_some();
-    let provider = match build_provider(provider_key, provider_cfg) {
-        Ok(p) => p,
+    let (_provider_key, is_cloud, provider) = match build_provider_for_role(&effective.machine, spec.route) {
+        Ok(res) => res,
         Err(err) => {
             if let Some(qm) = queue {
                 let _ = qm.mark_failed(&spec.job_id, "provider_init_failed");

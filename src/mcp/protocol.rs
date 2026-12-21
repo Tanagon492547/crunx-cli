@@ -87,6 +87,7 @@ pub fn tools_list_result() -> Value {
                         "target": { "type": "string", "description": "Relative file or directory inside the locked project root" },
                         "diff": { "type": "boolean", "description": "Scan only files changed in git diff" },
                         "focus": { "type": "string", "enum": ["all", "security", "test", "perf"] },
+                        "route": { "type": "string", "enum": ["scan", "deep-audit", "summarize"], "description": "Model routing role from [routing] (default: scan)" },
                         "confirmed": { "type": "boolean", "description": "Set true along with dry_run_token after user approves CONFIRMATION_REQUIRED" },
                         "dry_run_token": { "type": "string", "description": "Token returned by CONFIRMATION_REQUIRED gate" },
                         "ephemeral": { "type": "boolean", "description": "Skip persisting report to disk" }

@@ -98,6 +98,7 @@ fn sample_req(project_id: &str, actor: &str, content: &str) -> SubmitJobRequest 
         project_name: "demo".to_string(),
         target_scope: "src/app.rs".to_string(),
         focus: "security".to_string(),
+        route: None,
         ephemeral: true,
         brief_content: "brief".to_string(),
         brief_raw_tokens: 10,

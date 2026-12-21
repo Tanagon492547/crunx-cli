@@ -11,6 +11,7 @@ use crate::core::distiller::DistilledBrief;
 use crate::core::drift::{DriftStatus, StateDriftReport};
 use crate::core::graph::DependencyGraph;
 use crate::core::orchestrator::MicroTaskPlan;
+use crate::providers::routing::{resolve_route, RoutingRole};
 use crate::reporters::fs_guard::ensure_safe_reports_dir;
 
 #[derive(Debug, Clone, Serialize)]
@@ -19,6 +20,7 @@ pub struct DryRunPreview {
     pub micro_tasks_count: usize,
     pub total_tokens_est: usize,
     pub context_budget_tokens: usize,
+    pub route: String,
     pub provider: String,
     pub model: String,
     pub is_cloud_provider: bool,
@@ -47,6 +49,7 @@ pub struct GuardrailInput<'a> {
     pub target: Option<&'a str>,
     pub diff: bool,
     pub focus: ScanFocus,
+    pub route: RoutingRole,
     pub ephemeral: bool,
     pub confirmed: bool,
     pub dry_run_token: Option<&'a str>,
@@ -129,23 +132,27 @@ pub fn evaluate_start_scan_guardrails(input: &GuardrailInput<'_>) -> GuardrailDe
         }
     }
 
-    let provider_key = &input.effective.machine.routing.scan;
-    let provider_cfg = input.effective.machine.providers.get(provider_key);
-    let is_cloud = provider_cfg
-        .and_then(|p| p.api_key_env.as_deref())
-        .is_some();
-    let model = provider_cfg
-        .map(|p| p.model.clone())
-        .unwrap_or_else(|| "unknown".to_string());
-
+    let resolved = match resolve_route(&input.effective.machine, input.route) {
+        Ok(r) => r,
+        Err(err) => {
+            return GuardrailDecision::Block {
+                code: "CONFIG_ERROR",
+                reason: err.to_string(),
+                guidance: "Fix `[routing]` or `[providers]` in `~/.crux/config.toml` and verify with `crux doctor`."
+                    .to_string(),
+            };
+        }
+    };
+    let is_cloud = resolved.is_cloud;
     let total_tokens_est = input.brief.estimated_tokens + input.graph.total_code_tokens;
     let dry_run = DryRunPreview {
         files_count: input.graph.nodes.len(),
         micro_tasks_count: input.plan.len(),
         total_tokens_est,
         context_budget_tokens: input.effective.machine.budget.default_context_tokens,
-        provider: provider_key.clone(),
-        model,
+        route: input.route.as_str().to_string(),
+        provider: resolved.provider_name.to_string(),
+        model: resolved.config.model.clone(),
         is_cloud_provider: is_cloud,
     };
 
@@ -221,6 +228,7 @@ pub fn evaluate_start_scan_guardrails(input: &GuardrailInput<'_>) -> GuardrailDe
         input.target.unwrap_or("."),
         input.diff,
         input.focus,
+        input.route,
     );
 
     if input.confirmed && input.dry_run_token == Some(expected_token.as_str()) {
@@ -241,8 +249,9 @@ pub fn compute_dry_run_token(
     target: &str,
     diff: bool,
     focus: ScanFocus,
+    route: RoutingRole,
 ) -> String {
-    let seed = format!("{project_id}|{target}|{diff}|{focus:?}");
+    let seed = format!("{project_id}|{target}|{diff}|{focus:?}|{}", route.as_str());
     let digest = Sha256::digest(seed.as_bytes());
     format!(
         "dry_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",

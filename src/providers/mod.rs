@@ -1,4 +1,7 @@
+pub mod anthropic;
+pub mod gemini;
 pub mod openai_compat;
+pub mod routing;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -6,6 +9,8 @@ use std::pin::Pin;
 use anyhow::{bail, Result};
 
 use crate::config::machine::{ProviderConfig, ProviderType};
+use anthropic::AnthropicProvider;
+use gemini::GeminiProvider;
 use openai_compat::OpenAiCompatProvider;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -55,12 +60,13 @@ pub fn build_provider(name: &str, cfg: &ProviderConfig) -> Result<Box<dyn LlmPro
             let provider = OpenAiCompatProvider::from_config(name, cfg)?;
             Ok(Box::new(provider))
         }
-        ProviderType::Anthropic | ProviderType::Gemini => {
-            bail!(
-                "Provider '{}' ({:?}) adapter is scheduled for Phase 3 (Step 3.3). Use `openai-compatible` in Phase 1.",
-                name,
-                cfg.provider_type
-            )
+        ProviderType::Anthropic => {
+            let provider = AnthropicProvider::from_config(name, cfg)?;
+            Ok(Box::new(provider))
+        }
+        ProviderType::Gemini => {
+            let provider = GeminiProvider::from_config(name, cfg)?;
+            Ok(Box::new(provider))
         }
     }
 }
