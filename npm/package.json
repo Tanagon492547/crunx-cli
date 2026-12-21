@@ -1,5 +1,5 @@
 {
-  "name": "crunx-cli",
+  "name": "@tanagon2547/crunx-cli",
   "version": "0.1.1",
   "description": "Self-hosted Local AI Gateway & State-Driven DevSecOps CLI in Rust",
   "license": "MIT",

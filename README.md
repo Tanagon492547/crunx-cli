@@ -89,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/Tanagon492547/crunx-cli/main/instal
 #### Option 2: npm (No Git, No Rust)
 
 ```bash
-npm install -g crunx-cli
+npm install -g @tanagon2547/crunx-cli
 ```
 
 #### Option 3: Build from Source (Rust stable)
@@ -194,7 +194,7 @@ curl -fsSL https://raw.githubusercontent.com/Tanagon492547/crunx-cli/main/instal
 
 **วิธีที่ 2 — ติดตั้งผ่าน npm (ไม่ต้องมี Git หรือ Rust):**
 ```bash
-npm install -g crunx-cli
+npm install -g @tanagon2547/crunx-cli
 ```
 
 **วิธีที่ 3 — ติดตั้งจากซอร์สโค้ด (สำหรับนักพัฒนาที่มี Rust):**

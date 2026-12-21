@@ -1,4 +1,4 @@
-# crunx-cli (CRUX)
+# @tanagon2547/crunx-cli (CRUX)
 
 **Self-hosted Local AI Gateway & State-Driven DevSecOps CLI in Rust** — no Git or Rust toolchain required.
 
@@ -7,7 +7,7 @@ This npm package automatically downloads the matching prebuilt native binary fro
 ## Install
 
 ```bash
-npm install -g crunx-cli
+npm install -g @tanagon2547/crunx-cli
 ```
 
 ## Quick Start

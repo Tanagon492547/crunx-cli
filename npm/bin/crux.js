@@ -12,7 +12,7 @@ if (!fs.existsSync(binPath)) {
   console.error(
     "[crux] Native binary not found at " +
       binPath +
-      ". Try `npm rebuild crunx-cli` or install via install.ps1 / install.sh from https://github.com/Tanagon492547/crunx-cli."
+      ". Try `npm rebuild @tanagon2547/crunx-cli` or install via install.ps1 / install.sh from https://github.com/Tanagon492547/crunx-cli."
   );
   process.exit(1);
 }
