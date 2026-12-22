@@ -85,7 +85,62 @@ pub fn verify_receipts(
         tc.evidence = Some(ev);
     }
 
+    // Mask any raw secret values copied into AI descriptions/snippets AFTER verifying against disk.
+    redact_finding_secrets(findings, &[]);
+
     summary
+}
+
+/// Shared Secret-Shield pass (Reuse >= 2: `verify_receipts`, direct report sanitization):
+/// Scrubs recognized tokens and literal secret assignments from finding prose and evidence snippets
+/// so verified hardcoded-secret findings pinpoint the line without printing raw secret values.
+pub fn redact_finding_secrets(findings: &mut [Finding], custom_patterns: &[String]) {
+    let redactor = crate::core::redactor::Redactor::new(custom_patterns)
+        .or_else(|_| crate::core::redactor::Redactor::new(&[]))
+        .ok();
+    let assign_re = regex::Regex::new(
+        r#"(?i)((?:secret|token|password|passwd|api[_-]?key|private[_-]?key)[^\n"'`]{0,36}(?:[:=]|(?:\|\||\?\?))\s*['"`])([^'"`\n]{4,})(['"`])"#,
+    )
+    .ok();
+
+    for f in findings.iter_mut() {
+        if let Some(ref r) = redactor {
+            f.description = r.redact(&f.description).text;
+            f.fix_suggestion = r.redact(&f.fix_suggestion).text;
+            if let Some(ref mut ev) = f.evidence {
+                if let Some(ref snip) = ev.snippet {
+                    ev.snippet = Some(r.redact(snip).text);
+                }
+            }
+        }
+        let lower_meta = format!("{} {}", f.title, f.description).to_ascii_lowercase();
+        let is_secret_related = [
+            "secret",
+            "password",
+            "credential",
+            "api key",
+            "private key",
+            "hardcoded",
+            "token",
+        ]
+        .iter()
+        .any(|k| lower_meta.contains(k));
+        if is_secret_related {
+            if let Some(ref re) = assign_re {
+                f.description = re
+                    .replace_all(&f.description, "${1}[REDACTED:SECRET]${3}")
+                    .into_owned();
+                if let Some(ref mut ev) = f.evidence {
+                    if let Some(ref snip) = ev.snippet {
+                        ev.snippet = Some(
+                            re.replace_all(snip, "${1}[REDACTED:SECRET]${3}")
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn file_exists_in_root(canonical_root: &Path, raw_file: &str) -> bool {
@@ -307,5 +362,44 @@ mod tests {
         assert_eq!(findings[0].line, Some(6));
         assert!(findings[0].evidence.as_ref().unwrap().verified);
         assert_eq!(findings[0].evidence.as_ref().unwrap().line_start, Some(6));
+    }
+
+    #[test]
+    fn redacts_hardcoded_secret_values_in_verified_ai_evidence_after_verification() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/app/dashboard")).unwrap();
+        let dummy_val = format!("dev-seed-{}", "fallback-value-9876");
+        let line_code = format!(
+            "\"x-seed-secret\": process.env.NEXT_PUBLIC_SEED_SECRET || \"{dummy_val}\""
+        );
+        fs::write(
+            dir.path().join("src/app/dashboard/page.tsx"),
+            format!("export function callSeed() {{\n  return {{\n    {line_code}\n  }};\n}}\n"),
+        )
+        .unwrap();
+
+        let mut finding = make_finding(
+            "src/app/dashboard/page.tsx",
+            Some(3),
+            Some(&line_code),
+        );
+        finding.title = "Hardcoded fallback seed secret".to_string();
+        finding.description = format!("Fallback secret literal '{dummy_val}' sent from client");
+        let mut findings = vec![finding];
+        let mut tests = Vec::new();
+
+        let summary = verify_receipts(dir.path(), &mut findings, &mut tests);
+        assert_eq!(summary.verified_count, 1);
+        assert_eq!(findings[0].line, Some(3));
+        assert!(findings[0].evidence.as_ref().unwrap().verified);
+        let redacted_snip = findings[0]
+            .evidence
+            .as_ref()
+            .unwrap()
+            .snippet
+            .as_deref()
+            .unwrap();
+        assert!(!redacted_snip.contains(&dummy_val));
+        assert!(redacted_snip.contains("[REDACTED:SECRET]"));
     }
 }

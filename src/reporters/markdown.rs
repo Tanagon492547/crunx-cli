@@ -121,7 +121,7 @@ impl Reporter for MarkdownReporter {
         }
 
         out.push_str(
-            "\n---\n_Tip: Found a false positive or confirmed issue? Teach CRUX via `crux feedback <ID> --verdict fp|valid --reason \"...\"` (or MCP `submit_feedback`)._\n",
+            "\n---\n> **Scope & Disclaimer:** CRUX is a local **baseline pre-check** built to reduce Cloud AI token spend and act as an offline/urgent fallback — it does **not** replace expert/senior review.\n> **Project Flow/Spec Docs:** For flow-accurate security checks and test cases, list your spec/flow docs under `state_files` in `.crux.toml` (otherwise CRUX only tests what is visible in code).\n> **Feedback Loop:** Always report false positives, valid issues, or accepted risks via `crux feedback <ID> --verdict fp|valid|wontfix --reason \"...\"` (or MCP `submit_feedback`), and export anonymized diagnostics with `crux feedback --export`.\n",
         );
         out
     }

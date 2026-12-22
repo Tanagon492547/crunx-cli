@@ -293,6 +293,12 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
     let ticket = outcome.ticket().clone();
     let is_deduped = outcome.is_deduplicated();
 
+    let spec_advisory = if brief.sources_used.is_empty() {
+        Some("No project spec/flow docs found in state_files — CRUX will test only what is visible in code. Add spec/flow docs in .crux.toml for higher accuracy.")
+    } else {
+        None
+    };
+
     if !is_deduped && ctx.spawn_workers {
         spawn_background_scan(BackgroundScanJob {
             job_id: ticket.job_id.clone(),
@@ -322,6 +328,7 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
             "ahead_actors": ticket.ahead_actors,
             "estimated_wait_sec": ticket.estimated_wait_sec,
             "micro_tasks": plan.len(),
+            "spec_advisory": spec_advisory,
             "next_step": "Poll `get_scan_status` with this `job_id`, then fetch with `get_report`."
         }),
         false,
@@ -431,7 +438,8 @@ fn handle_get_report(ctx: &McpContext, raw_args: Value) -> Value {
                 "actor": actor.name,
                 "format": ext,
                 "content": content,
-                "feedback_instruction": "After verifying findings against real code, call `submit_feedback` (verdict: 'fp' | 'valid' | 'wontfix' + concise reason) so CRUX learns project false positives and tracks model precision."
+                "disclaimer": "CRUX is a baseline pre-check built to cut Cloud AI token spend and provide offline/urgent fallback — it does not replace expert/senior review. For flow-accurate tests, configure spec/flow docs under state_files in .crux.toml (without docs, CRUX tests only what is visible in code).",
+                "feedback_instruction": "After verifying findings against real code, call `submit_feedback` for every item you check (`finding_id`, `job_id`, `verdict`: 'fp' | 'valid' | 'wontfix', `pattern_key`, concise `reason`) so CRUX avoids repeating false positives and tracks model precision."
             }),
             false,
         ),

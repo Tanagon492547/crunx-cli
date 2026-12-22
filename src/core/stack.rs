@@ -10,6 +10,7 @@ pub struct StackManifest {
     pub has_prisma: bool,
     pub has_typed_orm: bool,
     pub has_react: bool,
+    pub has_nosql_sdk: bool,
     pub is_markdown_only_output: bool,
 }
 
@@ -57,6 +58,19 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
             push_unique(
                 &mut m.summary_lines,
                 "ORM: Typed JS/TS ORM detected (parameterized by default — flag SQLi only on raw string-interpolated SQL).",
+            );
+        }
+
+        if lower.contains("\"firebase\"")
+            || lower.contains("\"firebase-admin\"")
+            || lower.contains("\"@google-cloud/firestore\"")
+            || lower.contains("\"mongoose\"")
+            || lower.contains("\"mongodb\"")
+        {
+            m.has_nosql_sdk = true;
+            push_unique(
+                &mut m.summary_lines,
+                "DB (NoSQL): Firestore/Firebase/MongoDB SDK detected — DO NOT report SQL Injection (SQLi) on typed NoSQL document methods (.set/.update/.doc/.collection/setDoc/addDoc/updateDoc).",
             );
         }
 
@@ -134,10 +148,16 @@ pub fn format_stack_block(manifest: &StackManifest) -> String {
     out
 }
 
-/// Deterministic 0-token post-filter that downgrades clear stack-incompatible AI false positives.
-pub fn post_filter_findings(findings: &mut [Finding], manifest: &StackManifest) {
-    for f in findings.iter_mut() {
+/// Deterministic 0-token post-filter that suppresses 100%-certain stack-incompatible AI FPs
+/// (React JSX auto-escape XSS without a DOM sink, NoSQL document writes mislabeled as SQLi)
+/// and downgrades softer stack mismatches to `P3`. Returns the count of suppressed findings.
+pub fn post_filter_findings(findings: &mut Vec<Finding>, manifest: &StackManifest) -> usize {
+    let mut suppressed = 0usize;
+    let mut kept = Vec::with_capacity(findings.len());
+
+    for mut f in findings.drain(..) {
         if f.source != FindingSource::Ai {
+            kept.push(f);
             continue;
         }
         let text = format!("{} {}", f.title, f.description).to_ascii_lowercase();
@@ -147,6 +167,37 @@ pub fn post_filter_findings(findings: &mut [Finding], manifest: &StackManifest) 
             .and_then(|e| e.snippet.as_deref())
             .unwrap_or("")
             .to_ascii_lowercase();
+
+        // 1. Suppress React/Next.js JSX Auto-Escape XSS FPs when no real DOM/XSS sink is present.
+        let file_lower = f.file.to_ascii_lowercase();
+        if (manifest.has_react || file_lower.ends_with(".tsx") || file_lower.ends_with(".jsx"))
+            && (text.contains("xss") || text.contains("cross-site scripting"))
+        {
+            let has_real_xss_sink = [
+                "dangerouslysetinnerhtml",
+                "innerhtml",
+                "outerhtml",
+                "document.write",
+                "eval(",
+                "new function",
+                "javascript:",
+            ]
+            .iter()
+            .any(|sink| snippet_lower.contains(sink));
+            if !has_real_xss_sink {
+                suppressed += 1;
+                continue;
+            }
+        }
+
+        // 2. Suppress NoSQL document API calls (Firestore/Firebase/MongoDB) mislabeled as SQL Injection.
+        if (text.contains("sql injection") || text.contains("sqli"))
+            && (manifest.has_nosql_sdk || has_nosql_snippet_call(&snippet_lower))
+            && !has_raw_sql_keyword(&snippet_lower)
+        {
+            suppressed += 1;
+            continue;
+        }
 
         if manifest.has_prisma
             && (text.contains("sql injection") || text.contains("sqli"))
@@ -171,31 +222,6 @@ pub fn post_filter_findings(findings: &mut [Finding], manifest: &StackManifest) 
             f.severity = Severity::P3;
             f.description
                 .push_str(" [Auto-downgraded: MCP Markdown output is not rendered as browser HTML]");
-        }
-
-        // React/Next.js JSX Auto-Escape XSS Filter: `{item.name}` is escaped by default.
-        let file_lower = f.file.to_ascii_lowercase();
-        if (manifest.has_react || file_lower.ends_with(".tsx") || file_lower.ends_with(".jsx"))
-            && (text.contains("xss") || text.contains("cross-site scripting"))
-            && f.severity < Severity::P3
-        {
-            let has_real_xss_sink = [
-                "dangerouslysetinnerhtml",
-                "innerhtml",
-                "outerhtml",
-                "document.write",
-                "eval(",
-                "new function",
-                "javascript:",
-            ]
-            .iter()
-            .any(|sink| snippet_lower.contains(sink));
-            if !has_real_xss_sink {
-                f.severity = Severity::P3;
-                f.description.push_str(
-                    " [Auto-downgraded: React JSX text interpolation auto-escapes HTML by default]",
-                );
-            }
         }
 
         // Frontend UI Role-Mismatch Filter: suppress false "missing backend auth/SQLi" on pure UI components.
@@ -223,7 +249,40 @@ pub fn post_filter_findings(findings: &mut [Finding], manifest: &StackManifest) 
                 );
             }
         }
+        kept.push(f);
     }
+
+    *findings = kept;
+    suppressed
+}
+
+fn has_nosql_snippet_call(snippet_lower: &str) -> bool {
+    [
+        ".set(",
+        ".doc(",
+        ".collection(",
+        "setdoc(",
+        "adddoc(",
+        "updatedoc(",
+        "getdoc(",
+        "firestore",
+        "collection(",
+    ]
+    .iter()
+    .any(|k| snippet_lower.contains(k))
+}
+
+fn has_raw_sql_keyword(snippet_lower: &str) -> bool {
+    [
+        "select ",
+        "insert into",
+        "update ",
+        "delete from",
+        "$queryraw",
+        "$executeraw",
+    ]
+    .iter()
+    .any(|k| snippet_lower.contains(k))
 }
 
 #[cfg(test)]
@@ -373,9 +432,47 @@ mod tests {
             },
         ];
 
-        post_filter_findings(&mut findings, &manifest);
-        assert_eq!(findings[0].severity, Severity::P3);
-        assert!(findings[0].description.contains("auto-escapes HTML"));
-        assert_eq!(findings[1].severity, Severity::P1);
+        let suppressed = post_filter_findings(&mut findings, &manifest);
+        assert_eq!(suppressed, 1);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "SEC-006");
+        assert_eq!(findings[0].severity, Severity::P1);
+    }
+
+    #[test]
+    fn suppresses_firestore_nosql_sqli_false_positive() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies":{"firebase-admin":"^12.0.0"}}"#,
+        )
+        .unwrap();
+        let manifest = detect_stack_manifest(dir.path());
+        assert!(manifest.has_nosql_sdk);
+        assert!(format_stack_block(&manifest).contains("NoSQL"));
+
+        let mut findings = vec![Finding {
+            id: "SEC-002".to_string(),
+            severity: Severity::P1,
+            source: FindingSource::Ai,
+            category: FindingCategory::Security,
+            file: "src/app/api/withdrawals/route.ts".to_string(),
+            line: Some(149),
+            title: "SQL Injection risk".to_string(),
+            description: "User object written to database".to_string(),
+            fix_suggestion: "Use parameterized query".to_string(),
+            evidence: Some(Evidence {
+                file: "src/app/api/withdrawals/route.ts".to_string(),
+                line_start: Some(149),
+                line_end: Some(149),
+                snippet: Some("t.set(withdrawalRef, newWithdrawal);".to_string()),
+                rule_id: None,
+                verified: true,
+            }),
+        }];
+
+        let suppressed = post_filter_findings(&mut findings, &manifest);
+        assert_eq!(suppressed, 1);
+        assert!(findings.is_empty());
     }
 }

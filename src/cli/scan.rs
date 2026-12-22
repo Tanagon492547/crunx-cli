@@ -68,6 +68,11 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         &effective.project.project.state_files,
         effective.machine.mcp.stale_state_days,
     );
+    if !opts.quiet && !opts.dry_run && brief.sources_used.is_empty() {
+        eprintln!(
+            "[crux] Tip: No project spec/flow docs found in state_files — CRUX will test only what is visible in code (add spec/flow docs in .crux.toml for higher accuracy)."
+        );
+    }
     let remote_limits = if let Some(ref server_url) = effective.machine.server_url {
         Some(remote::fetch_server_limits(server_url).await)
     } else {
@@ -185,11 +190,19 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
     } else {
         None
     };
+    let raw_static = static_batch.all_findings();
+    let raw_static_len = raw_static.len();
     let static_findings = filter_static_findings(
         &project_root,
-        static_batch.all_findings(),
+        raw_static,
         diff_hop0_set.as_ref(),
     );
+    if !opts.quiet && raw_static_len > static_findings.len() {
+        eprintln!(
+            "[crux] Precision Guard: filtered {} out-of-scope/ignored static noise finding(s).",
+            raw_static_len - static_findings.len()
+        );
+    }
     if !opts.quiet {
         let missing: Vec<&str> = crate::scanners::probe_scanners(&effective.project.scanners.enabled)
             .into_iter()
@@ -361,9 +374,15 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         if !opts.quiet {
             eprintln!("[crux remote] Verifying receipts locally (0-token)...");
         }
-        crate::core::stack::post_filter_findings(&mut report.findings, &stack_manifest);
-        verify_receipts(&project_root, &mut report.findings, &mut report.test_cases);
+        let suppressed = crate::core::stack::post_filter_findings(&mut report.findings, &stack_manifest);
+        let v_summary = verify_receipts(&project_root, &mut report.findings, &mut report.test_cases);
         crate::core::orchestrator::finalize_findings(&mut report.findings);
+        if !opts.quiet && (suppressed > 0 || v_summary.dropped_hallucinated_count > 0) {
+            eprintln!(
+                "[crux] Precision Guard: suppressed {suppressed} stack-incompatible FP(s), dropped {} hallucinated finding(s).",
+                v_summary.dropped_hallucinated_count
+            );
+        }
 
         let markdown = MarkdownReporter.render(&report);
         let saved = write_isolated_report(

@@ -80,7 +80,7 @@ pub fn tools_list_result() -> Value {
             },
             {
                 "name": "start_scan",
-                "description": "Async hybrid 0-token + AI DevSecOps scan with 3-Layer Guardrails (UE-01..UE-07). Returns immediately with job_id + FIFO ticket or CONFIRMATION_REQUIRED.",
+                "description": "Async baseline pre-check (hybrid 0-token + AI DevSecOps scan, reduces Cloud AI tokens / offline fallback; NOT a substitute for expert review). Configure state_files with spec/flow docs for flow-accurate tests. Returns immediately with job_id + FIFO ticket or CONFIRMATION_REQUIRED.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -110,7 +110,7 @@ pub fn tools_list_result() -> Value {
             },
             {
                 "name": "get_report",
-                "description": "Fetch isolated Markdown or JSON scan report (strictly locked to current project_id and actor, UE-02).",
+                "description": "Fetch isolated Markdown or JSON baseline pre-check report (strictly locked to current project_id and actor, UE-02). Verify findings against real code and call submit_feedback for every fp/valid/wontfix item.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

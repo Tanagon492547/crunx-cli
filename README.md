@@ -31,6 +31,11 @@ CRUX cuts recurring LLM token spend on security reviews, test-case generation, a
 - **Provider-Agnostic Smart Routing:** Route `summarize`, `scan`, and `deep-audit` independently across local OpenAI-compatible servers, Anthropic (`x-api-key`), and Gemini (`x-goog-api-key` header only).
 - **Multi-Interface & Zero-Leak Isolation:** One Rust core powering CLI (`crux`), Async MCP `stdio` server (`crux mcp` with 3-Layer Guardrails `UE-01`–`UE-07`, Remote Host `server_url` support, and actionable `"guidance"` in `get_scan_status`), and a Zero-Retention Team HTTP daemon (`crux serve` with Bearer auth, dedicated poll rate limiter, and `--ephemeral` single-read mode).
 
+> **Scope & Disclaimer (ข้อควรทราบ)**
+> - CRUX เป็นเครื่องมือตรวจ **ความปลอดภัย/บั๊กพื้นฐาน (Baseline Pre-Check)** เพื่อช่วยลดค่า Cloud AI Token และใช้สำรองยามเน็ตล่ม/API ล่ม/เร่งส่งงาน **ไม่ได้มาแทนที่ผู้เชี่ยวชาญหรือ Senior Code Review**
+> - หากต้องการ **Test Cases ตาม Flow โปรเจกต์** ให้เตรียมเอกสาร spec/flow ไว้ใน `state_files` ของ `.crux.toml` — หากไม่มีเอกสาร CRUX จะวิเคราะห์เท่าที่มองเห็นจากซอร์สโค้ด
+> - เมื่อเจอผลที่ผิด (`fp`), จุดจริง (`valid`), หรือยอมรับได้ (`wontfix`) แนะนำให้ส่ง `crux feedback` (หรือ MCP `submit_feedback`) กลับมาทุกครั้งเพื่อให้ CRUX เรียนรู้ และส่งออก `.json` แบบ Zero-Leak ด้วย `crux feedback --export` ได้
+
 ### How It Works
 
 ```mermaid

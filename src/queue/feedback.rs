@@ -115,7 +115,12 @@ impl QueueManager {
         let mut stmt = conn.prepare(
             "SELECT pattern_key, reason
              FROM feedback
-             WHERE verdict = 'fp' AND (project_id = ?1 OR scope = 'global')
+             WHERE id IN (
+                 SELECT MAX(id)
+                 FROM feedback
+                 WHERE verdict = 'fp' AND (project_id = ?1 OR scope = 'global')
+                 GROUP BY LOWER(TRIM(pattern_key))
+             )
              ORDER BY created_at DESC, id DESC
              LIMIT ?2",
         )?;
@@ -331,5 +336,44 @@ mod tests {
         let other_id = list.iter().find(|e| e.finding_id == "SEC-009").unwrap().id;
         assert!(qm.delete_feedback(other_id, None).unwrap());
         assert_eq!(qm.list_feedback(None, 50).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_pattern_keys_do_not_crowd_out_older_distinct_learned_rules() {
+        let dir = tempdir().unwrap();
+        let qm = QueueManager::open(&dir.path().join("queue.db"), QueueConfig::default()).unwrap();
+
+        qm.record_feedback(&FeedbackInput {
+            project_id: "proj-a".into(),
+            job_id: Some("job-0".into()),
+            finding_id: "SEC-001".into(),
+            model: Some("qwen2.5-coder:7b".into()),
+            actor: "alice".into(),
+            verdict: "fp".into(),
+            pattern_key: "react-jsx-auto-escape-xss".into(),
+            reason: "React JSX escapes HTML by default".into(),
+            scope: "project".into(),
+        })
+        .unwrap();
+
+        for i in 0..25 {
+            qm.record_feedback(&FeedbackInput {
+                project_id: "proj-a".into(),
+                job_id: Some("job-1".into()),
+                finding_id: format!("GITLEAKS-{i:03}"),
+                model: Some("static:gitleaks".into()),
+                actor: "alice".into(),
+                verdict: "fp".into(),
+                pattern_key: "next-build-manifest".into(),
+                reason: "Ignore .next build cache".into(),
+                scope: "project".into(),
+            })
+            .unwrap();
+        }
+
+        let rules = qm.load_learned_rules("proj-a", 5, 500).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|r| r.contains("next-build-manifest")));
+        assert!(rules.iter().any(|r| r.contains("react-jsx-auto-escape-xss")));
     }
 }

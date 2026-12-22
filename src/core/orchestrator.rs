@@ -466,19 +466,28 @@ pub async fn run_hybrid_scan(
     }
 
     let mut findings = merge_and_dedupe_findings(input.static_findings, &ai_findings);
+    let mut suppressed_count = 0usize;
     if let Some(root) = input.project_root {
         let manifest = crate::core::stack::detect_stack_manifest(root);
-        crate::core::stack::post_filter_findings(&mut findings, &manifest);
+        suppressed_count = crate::core::stack::post_filter_findings(&mut findings, &manifest);
     }
     let mut test_cases = dedupe_test_cases(&ai_tests);
-    let unverified_count = if let Some(root) = input.project_root {
+    let (unverified_count, dropped_count) = if let Some(root) = input.project_root {
         if let Some(cb) = input.on_progress {
             cb("Verifying receipts on disk (0-token)...");
         }
-        crate::core::verifier::verify_receipts(root, &mut findings, &mut test_cases).unverified_count
+        let v = crate::core::verifier::verify_receipts(root, &mut findings, &mut test_cases);
+        (v.unverified_count, v.dropped_hallucinated_count)
     } else {
-        0
+        (0, 0)
     };
+    if let Some(cb) = input.on_progress {
+        if suppressed_count > 0 || dropped_count > 0 {
+            cb(&format!(
+                "Precision Guard: suppressed {suppressed_count} stack-incompatible FP(s), dropped {dropped_count} hallucinated finding(s)."
+            ));
+        }
+    }
     finalize_findings(&mut findings);
 
     Ok(OrchestratorOutput {
