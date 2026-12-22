@@ -72,7 +72,7 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             default_context_tokens: 6144,
-            max_output_tokens: 1536,
+            max_output_tokens: 2048,
         }
     }
 }

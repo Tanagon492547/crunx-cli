@@ -57,6 +57,10 @@ max_chunks_per_job = 15
 job_timeout_sec = 900
 show_actor_names = true
 
+[budget]
+default_context_tokens = 8192
+max_output_tokens = 2048
+
 [providers.local_main]
 type = "openai-compatible"
 base_url = "http://{addr}/v1"

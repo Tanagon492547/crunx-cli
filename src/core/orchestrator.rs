@@ -42,72 +42,75 @@ impl MicroTaskKind {
 
     fn system_prompt(self) -> &'static str {
         match self {
-            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Static scanners already cover obvious hardcoded secrets/CVEs — focus on logic, auth, authorization, injection, PDPA, and business-flow flaws static tools miss. Avoid false positives. Return ONLY valid JSON matching the schema.",
-            Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design high-value edge, negative, auth, and concurrency test cases for the target code. Return ONLY valid JSON matching the schema.",
-            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Identify unnecessary allocations, N+1 queries, blocking I/O, or memory risks. Return ONLY valid JSON matching the schema.",
+            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Static scanners already cover obvious hardcoded secrets/CVEs — focus on logic, auth, authorization, injection, PDPA, and business-flow flaws static tools miss. Avoid false positives. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences per description/fix_suggestion; empty array if no real issues).",
+            Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design AT MOST 5 high-value edge, negative, auth, or concurrency test cases for the target code (concise steps, short expected_result). Return ONLY compact valid JSON matching the schema.",
+            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Identify AT MOST 5 highest-impact allocation, N+1 query, blocking I/O, or memory risks (1-2 concise sentences each; empty array if none). Return ONLY compact valid JSON matching the schema.",
         }
     }
 
     pub fn json_schema(self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
+        let evidence_schema = serde_json::json!({
+            "type": ["object", "null"],
             "properties": {
-                "findings": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
-                            "source": { "type": "string", "enum": ["ai"] },
-                            "category": { "type": "string", "enum": ["security", "bug", "perf", "pdpa"] },
-                            "file": { "type": "string" },
-                            "line": { "type": ["integer", "null"] },
-                            "title": { "type": "string" },
-                            "description": { "type": "string" },
-                            "fix_suggestion": { "type": "string" },
-                            "evidence": {
-                                "type": ["object", "null"],
-                                "properties": {
-                                    "file": { "type": "string" },
-                                    "line_start": { "type": ["integer", "null"] },
-                                    "line_end": { "type": ["integer", "null"] },
-                                    "snippet": { "type": ["string", "null"] }
-                                },
-                                "required": ["file", "line_start", "line_end", "snippet"]
-                            }
-                        },
-                        "required": ["id", "severity", "source", "category", "file", "line", "title", "description", "fix_suggestion", "evidence"]
+                "file": { "type": "string" },
+                "line_start": { "type": ["integer", "null"] },
+                "line_end": { "type": ["integer", "null"] },
+                "snippet": { "type": ["string", "null"] }
+            },
+            "required": ["file", "line_start", "line_end", "snippet"]
+        });
+
+        match self {
+            Self::Security | Self::Perf => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "findings": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+                                "source": { "type": "string", "enum": ["ai"] },
+                                "category": { "type": "string", "enum": ["security", "bug", "perf", "pdpa"] },
+                                "file": { "type": "string" },
+                                "line": { "type": ["integer", "null"] },
+                                "title": { "type": "string" },
+                                "description": { "type": "string" },
+                                "fix_suggestion": { "type": "string" },
+                                "evidence": evidence_schema
+                            },
+                            "required": ["id", "severity", "source", "category", "file", "line", "title", "description", "fix_suggestion", "evidence"]
+                        }
                     }
                 },
-                "test_cases": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "title": { "type": "string" },
-                            "target_file": { "type": "string" },
-                            "scenario_type": { "type": "string", "enum": ["edge", "negative", "auth", "concurrency"] },
-                            "steps": { "type": "array", "items": { "type": "string" } },
-                            "expected_result": { "type": "string" },
-                            "code_snippet": { "type": ["string", "null"] },
-                            "evidence": {
-                                "type": ["object", "null"],
-                                "properties": {
-                                    "file": { "type": "string" },
-                                    "line_start": { "type": ["integer", "null"] },
-                                    "line_end": { "type": ["integer", "null"] },
-                                    "snippet": { "type": ["string", "null"] }
-                                },
-                                "required": ["file", "line_start", "line_end", "snippet"]
-                            }
-                        },
-                        "required": ["title", "target_file", "scenario_type", "steps", "expected_result", "code_snippet", "evidence"]
+                "required": ["findings"]
+            }),
+            Self::Test => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "test_cases": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "target_file": { "type": "string" },
+                                "scenario_type": { "type": "string", "enum": ["edge", "negative", "auth", "concurrency"] },
+                                "steps": { "type": "array", "items": { "type": "string" } },
+                                "expected_result": { "type": "string" },
+                                "code_snippet": { "type": ["string", "null"] },
+                                "evidence": evidence_schema
+                            },
+                            "required": ["title", "target_file", "scenario_type", "steps", "expected_result", "code_snippet", "evidence"]
+                        }
                     }
-                }
-            },
-            "required": ["findings", "test_cases"]
-        })
+                },
+                "required": ["test_cases"]
+            }),
+        }
     }
 }
 

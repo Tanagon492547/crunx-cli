@@ -64,7 +64,7 @@ impl QueueManager {
         guard: &dyn ResourceGuard,
         timeout: Duration,
     ) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
 
         loop {
             let _ = self.reclaim_timed_out_jobs();
@@ -89,7 +89,11 @@ impl QueueManager {
                         }
                     }
                 }
-                PeekState::NotHead => {}
+                PeekState::NotHead => {
+                    if self.has_running_jobs() {
+                        deadline = Instant::now() + timeout;
+                    }
+                }
             }
 
             if Instant::now() >= deadline {
@@ -98,6 +102,16 @@ impl QueueManager {
             }
             tokio::time::sleep(TURN_POLL_INTERVAL).await;
         }
+    }
+
+    fn has_running_jobs(&self) -> bool {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE status = 'running')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
     }
 
     fn peek_turn_state(&self, job_id: &str) -> Result<PeekState> {
@@ -302,14 +316,17 @@ impl QueueManager {
         Ok(affected)
     }
 
-    /// Reclaims `queued` jobs abandoned past `job_timeout_sec` so dead clients never block the head.
+    /// Reclaims `queued` jobs abandoned past `job_timeout_sec` ONLY when no other job is actively running,
+    /// so teammates waiting behind a long legitimate scan are never falsely marked `queued_stale`.
     pub fn reclaim_stale_queued_jobs(&self) -> Result<usize> {
         let cutoff_ms = Utc::now().timestamp_millis() - (self.cfg().job_timeout_sec as i64 * 1000);
         let now_ms = Utc::now().timestamp_millis();
         let affected = self.lock_conn().execute(
             "UPDATE jobs
              SET status = 'failed', current_step = 'queued_stale', finished_at = ?1
-             WHERE status = 'queued' AND created_at < ?2",
+             WHERE status = 'queued'
+               AND created_at < ?2
+               AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running')",
             params![now_ms, cutoff_ms],
         )?;
         Ok(affected)

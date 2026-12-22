@@ -381,3 +381,16 @@ fn assigns_unique_finding_ids_and_groups_multi_file_patterns() {
     assert_eq!(findings[1].id, "SEC-002");
     assert!(findings.iter().any(|f| f.file.contains("(+2 files)")));
 }
+
+#[test]
+fn task_specific_json_schemas_split_findings_and_test_cases_with_max_items() {
+    let sec = crate::core::orchestrator::MicroTaskKind::Security.json_schema();
+    assert_eq!(sec["required"], serde_json::json!(["findings"]));
+    assert_eq!(sec["properties"]["findings"]["maxItems"], 5);
+    assert!(sec["properties"].get("test_cases").is_none());
+
+    let tst = crate::core::orchestrator::MicroTaskKind::Test.json_schema();
+    assert_eq!(tst["required"], serde_json::json!(["test_cases"]));
+    assert_eq!(tst["properties"]["test_cases"]["maxItems"], 5);
+    assert!(tst["properties"].get("findings").is_none());
+}

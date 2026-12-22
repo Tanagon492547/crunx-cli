@@ -357,3 +357,43 @@ fn reclaim_timed_out_jobs_preserves_active_job_with_recent_checkpoint() {
     assert_eq!(qm.get_job(&active_id).unwrap().unwrap().status, JobStatus::Running);
     assert_eq!(qm.get_job(&stale_id).unwrap().unwrap().status, JobStatus::Failed);
 }
+
+#[test]
+fn reclaim_stale_queued_jobs_preserves_queued_job_while_another_is_running() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("queue_stale.db");
+    let mut cfg = QueueConfig::default();
+    cfg.job_timeout_sec = 60;
+    let qm = QueueManager::open(&db, cfg).unwrap();
+
+    let runner = qm.enqueue(&req("proj-a", "alice", "src/run.rs", 5)).unwrap();
+    let waiter = qm.enqueue(&req("proj-b", "bob", "src/wait.rs", 5)).unwrap();
+    let run_id = runner.ticket().job_id.clone();
+    let wait_id = waiter.ticket().job_id.clone();
+
+    let old_ms = chrono::Utc::now().timestamp_millis() - 120_000;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE jobs SET status = 'running', started_at = ?1 WHERE id = ?2",
+            rusqlite::params![old_ms, run_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE jobs SET created_at = ?1 WHERE id = ?2",
+            rusqlite::params![old_ms, wait_id],
+        )
+        .unwrap();
+    }
+
+    // While another job is actively running, the queued job MUST NOT be reclaimed as queued_stale.
+    assert_eq!(qm.reclaim_stale_queued_jobs().unwrap(), 0);
+    assert_eq!(qm.get_job(&wait_id).unwrap().unwrap().status, JobStatus::Queued);
+
+    // Once no job is running, the abandoned queued job IS reclaimed.
+    qm.mark_completed(&run_id, None).unwrap();
+    assert_eq!(qm.reclaim_stale_queued_jobs().unwrap(), 1);
+    let after = qm.get_job(&wait_id).unwrap().unwrap();
+    assert_eq!(after.status, JobStatus::Failed);
+    assert_eq!(after.current_step, "queued_stale");
+}
