@@ -302,6 +302,7 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
             actor: actor.name.clone(),
             target_scope,
             target_path,
+            diff: args.diff,
             focus,
             route,
             ephemeral: args.ephemeral,
@@ -536,6 +537,7 @@ struct BackgroundScanJob {
     actor: String,
     target_scope: String,
     target_path: Option<PathBuf>,
+    diff: bool,
     focus: ScanFocus,
     route: RoutingRole,
     ephemeral: bool,
@@ -556,10 +558,27 @@ fn spawn_background_scan(job: BackgroundScanJob) {
             .as_ref()
             .map(|p| if p.is_absolute() { p.clone() } else { job.project_root.join(p) })
             .unwrap_or_else(|| job.project_root.clone());
-        let static_findings =
+        let raw_static =
             run_enabled_scanners_async(&static_target, &job.effective.project.scanners)
                 .await
                 .all_findings();
+        let diff_hop0_set: Option<std::collections::HashSet<String>> = if job.diff {
+            Some(
+                job.graph
+                    .nodes
+                    .iter()
+                    .filter(|n| n.hop == 0)
+                    .map(|n| n.rel_path.to_ascii_lowercase())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let static_findings = crate::scanners::filter_static_findings(
+            &job.project_root,
+            raw_static,
+            diff_hop0_set.as_ref(),
+        );
 
         let remote_url = job
             .effective

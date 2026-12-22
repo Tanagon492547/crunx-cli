@@ -211,7 +211,14 @@ async fn resumes_from_sqlite_checkpoint_and_combines_static_plus_ai() {
             title: "Cached bug finding".to_string(),
             description: "Restored from checkpoint".to_string(),
             fix_suggestion: "Fix bounds".to_string(),
-            evidence: None,
+            evidence: Some(crate::reporters::model::Evidence {
+                file: "src/mod_0.rs".to_string(),
+                line_start: Some(4),
+                line_end: Some(4),
+                snippet: Some("let c = a + b;".to_string()),
+                rule_id: None,
+                verified: false,
+            }),
         }],
         test_cases: Vec::new(),
     };
@@ -364,7 +371,7 @@ async fn retries_failed_chunk_and_returns_partial_report_when_later_chunk_fails(
 
 #[test]
 fn assigns_unique_finding_ids_and_groups_multi_file_patterns() {
-    let make = |file: &str, title: &str| Finding {
+    let make = |file: &str, title: &str, verified: bool| Finding {
         id: "SEC-01".into(),
         severity: Severity::P2,
         source: FindingSource::Ai,
@@ -374,21 +381,39 @@ fn assigns_unique_finding_ids_and_groups_multi_file_patterns() {
         title: title.into(),
         description: "desc".into(),
         fix_suggestion: "fix".into(),
-        evidence: None,
+        evidence: Some(crate::reporters::model::Evidence {
+            file: file.into(),
+            line_start: Some(1),
+            line_end: Some(1),
+            snippet: Some("handler()".into()),
+            rule_id: None,
+            verified,
+        }),
     };
 
     let mut findings = vec![
-        make("src/a.ts", "Missing rate limit"),
-        make("src/b.ts", "Missing rate limit"),
-        make("src/c.ts", "Missing rate limit"),
-        make("src/d.ts", "Weak token entropy"),
+        make("src/a.ts", "Missing rate limit", true),
+        make("src/b.ts", "Missing rate limit", true),
+        make("src/c.ts", "Missing rate limit", true),
+        make("src/d.ts", "Weak entropy", true),
+        // Secret findings across 3 files must NEVER be collapsed into 1 entry.
+        make("src/s1.ts", "Hardcoded Secret", true),
+        make("src/s2.ts", "Hardcoded Secret", true),
+        make("src/s3.ts", "Hardcoded Secret", true),
+        // Unverified findings across 3 files must NEVER be collapsed either.
+        make("src/u1.ts", "Unverified issue", false),
+        make("src/u2.ts", "Unverified issue", false),
+        make("src/u3.ts", "Unverified issue", false),
     ];
 
     crate::core::orchestrator::finalize_findings(&mut findings);
-    assert_eq!(findings.len(), 2);
+    assert_eq!(findings.len(), 8);
     assert_eq!(findings[0].id, "SEC-001");
-    assert_eq!(findings[1].id, "SEC-002");
-    assert!(findings.iter().any(|f| f.file.contains("(+2 files)")));
+    assert_eq!(findings[7].id, "SEC-008");
+    assert_eq!(
+        findings.iter().filter(|f| f.file.contains("(+2 files)")).count(),
+        1
+    );
 }
 
 #[test]

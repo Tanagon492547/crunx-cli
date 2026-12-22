@@ -42,9 +42,9 @@ impl MicroTaskKind {
 
     fn system_prompt(self) -> &'static str {
         match self {
-            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Default to {\"findings\": []} unless a concrete, exploitable flaw is directly visible in these lines. NEVER speculate about missing auth/validation that may live in enclosing layouts, middleware, callers, or backend outside this chunk. On FRONTEND_UI files, check ONLY XSS sinks (dangerouslySetInnerHTML/innerHTML), leaked secrets, unsafe redirects, or broken client logic — do NOT report missing server-side auth. Static scanners cover secrets/CVEs. Every finding MUST quote an exact 1-line verbatim evidence.snippet from the code chunk. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
+            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Default to {\"findings\": []} unless a concrete, exploitable flaw is directly visible in these lines. NEVER speculate about missing auth/validation that may live in enclosing layouts, middleware, callers, or backend outside this chunk. On FRONTEND_UI files, check ONLY XSS sinks (dangerouslySetInnerHTML/innerHTML), leaked secrets, unsafe redirects, or broken client logic — do NOT report missing server-side auth. Static scanners cover secrets/CVEs — report a hardcoded secret ONLY if a literal non-placeholder secret value is directly visible (never flag imports or UI role/label config maps). Full Hop 0 lines are prefixed with 'N| ' (1-based line numbers): cite exact line numbers from that prefix and NEVER include the 'N| ' prefix inside evidence.snippet. Every finding MUST quote an exact 1-line verbatim evidence.snippet from the code chunk. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
             Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design AT MOST 5 high-value edge, negative, auth, or concurrency test cases for the target code (concise steps, short expected_result). Return ONLY compact valid JSON matching the schema.",
-            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Default to {\"findings\": []} unless a concrete allocation, N+1 query, blocking I/O, or memory leak is directly visible in these lines. Every finding MUST quote an exact 1-line verbatim evidence.snippet. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
+            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Default to {\"findings\": []} unless a concrete allocation, N+1 query, blocking I/O, or memory leak is directly visible in these lines. Full Hop 0 lines are prefixed with 'N| ' (1-based line numbers): cite exact line numbers from that prefix and NEVER include the 'N| ' prefix inside evidence.snippet. Every finding MUST quote an exact 1-line verbatim evidence.snippet. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
         }
     }
 
@@ -617,7 +617,11 @@ fn build_micro_task_prompt(
         if remaining < 64 {
             break;
         }
-        let body: String = node.content.chars().take(remaining).collect();
+        let body: String = if node.is_skeleton {
+            node.content.chars().take(remaining).collect()
+        } else {
+            format_numbered_code(&node.content, remaining)
+        };
         used_chars += body.chars().count();
         prompt.push_str(&format!(
             "\n### File: {} (Hop {}, {}, ROLE: {})\n```\n{}\n```\n",
@@ -626,6 +630,21 @@ fn build_micro_task_prompt(
     }
 
     prompt
+}
+
+fn format_numbered_code(content: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for (idx, line) in content.lines().enumerate() {
+        let formatted = format!("{}| {line}\n", idx + 1);
+        let len = formatted.chars().count();
+        if used + len > max_chars {
+            break;
+        }
+        out.push_str(&formatted);
+        used += len;
+    }
+    out
 }
 
 fn format_static_summary(findings: &[Finding], max_tokens: usize) -> String {
@@ -697,12 +716,14 @@ fn category_code(cat: FindingCategory) -> u8 {
 }
 
 pub fn finalize_findings(findings: &mut Vec<Finding>) {
-    // 1. Group identical AI patterns appearing across 3+ distinct files into 1 compact entry.
+    // 1. Group identical VERIFIED non-secret AI patterns across 3+ distinct files into 1 compact entry.
+    //    Never collapse [UNVERIFIED] findings or secret findings under an unrelated head file.
     let mut grouped_ai: BTreeMap<(u8, String), Vec<Finding>> = BTreeMap::new();
     let mut keep = Vec::new();
     for f in findings.drain(..) {
-        if f.source == FindingSource::Ai {
-            let norm_title = f.title.trim().to_ascii_lowercase();
+        let norm_title = f.title.trim().to_ascii_lowercase();
+        let is_verified = f.evidence.as_ref().is_some_and(|e| e.verified);
+        if f.source == FindingSource::Ai && is_verified && !is_secret_title(&norm_title) {
             grouped_ai
                 .entry((category_code(f.category), norm_title))
                 .or_default()
@@ -771,6 +792,20 @@ pub fn finalize_findings(findings: &mut Vec<Finding>) {
         }
     }
     *findings = keep;
+}
+
+fn is_secret_title(norm_title: &str) -> bool {
+    [
+        "secret",
+        "credential",
+        "api key",
+        "private key",
+        "hardcoded",
+        "password",
+        "token",
+    ]
+    .iter()
+    .any(|k| norm_title.contains(k))
 }
 
 pub fn dedupe_test_cases(cases: &[TestCase]) -> Vec<TestCase> {

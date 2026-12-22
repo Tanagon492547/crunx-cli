@@ -1,7 +1,10 @@
+pub mod filter;
 pub mod gitleaks;
 pub mod lockfile;
 pub mod osv;
 pub mod semgrep;
+
+pub use filter::filter_static_findings;
 
 use std::path::Path;
 

@@ -9,6 +9,7 @@ pub struct StackManifest {
     pub summary_lines: Vec<String>,
     pub has_prisma: bool,
     pub has_typed_orm: bool,
+    pub has_react: bool,
     pub is_markdown_only_output: bool,
 }
 
@@ -59,6 +60,9 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
             );
         }
 
+        if lower.contains("\"react\"") || lower.contains("\"next\"") {
+            m.has_react = true;
+        }
         if lower.contains("\"react\"")
             || lower.contains("\"next\"")
             || lower.contains("\"vue\"")
@@ -66,7 +70,7 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         {
             push_unique(
                 &mut m.summary_lines,
-                "Frontend UI (React/Next/Vue/Svelte): Auto-escaped templates & client-side only — DO NOT report missing backend auth/authorization on UI components; flag XSS only on dangerouslySetInnerHTML/v-html/innerHTML.",
+                "Frontend UI (React/Next/Vue/Svelte): JSX/templates auto-escape HTML by default — DO NOT report missing backend auth on UI components, DO NOT report XSS on {expr} text interpolation without dangerouslySetInnerHTML/v-html/innerHTML/eval/javascript:, and NEVER recommend dangerouslySetInnerHTML as a fix.",
             );
         }
 
@@ -167,6 +171,31 @@ pub fn post_filter_findings(findings: &mut [Finding], manifest: &StackManifest) 
             f.severity = Severity::P3;
             f.description
                 .push_str(" [Auto-downgraded: MCP Markdown output is not rendered as browser HTML]");
+        }
+
+        // React/Next.js JSX Auto-Escape XSS Filter: `{item.name}` is escaped by default.
+        let file_lower = f.file.to_ascii_lowercase();
+        if (manifest.has_react || file_lower.ends_with(".tsx") || file_lower.ends_with(".jsx"))
+            && (text.contains("xss") || text.contains("cross-site scripting"))
+            && f.severity < Severity::P3
+        {
+            let has_real_xss_sink = [
+                "dangerouslysetinnerhtml",
+                "innerhtml",
+                "outerhtml",
+                "document.write",
+                "eval(",
+                "new function",
+                "javascript:",
+            ]
+            .iter()
+            .any(|sink| snippet_lower.contains(sink));
+            if !has_real_xss_sink {
+                f.severity = Severity::P3;
+                f.description.push_str(
+                    " [Auto-downgraded: React JSX text interpolation auto-escapes HTML by default]",
+                );
+            }
         }
 
         // Frontend UI Role-Mismatch Filter: suppress false "missing backend auth/SQLi" on pure UI components.
@@ -290,5 +319,63 @@ mod tests {
         post_filter_findings(&mut findings, &manifest);
         assert_eq!(findings[0].severity, Severity::P3);
         assert!(findings[0].description.contains("Frontend UI component"));
+    }
+
+    #[test]
+    fn downgrades_react_jsx_auto_escape_xss_fp_but_keeps_dangerously_set_inner_html() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies":{"next":"15.0.0","react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        let manifest = detect_stack_manifest(dir.path());
+        assert!(manifest.has_react);
+
+        let mut findings = vec![
+            Finding {
+                id: "SEC-005".to_string(),
+                severity: Severity::P1,
+                source: FindingSource::Ai,
+                category: FindingCategory::Security,
+                file: "src/components/Table.tsx".to_string(),
+                line: Some(249),
+                title: "Cross-site scripting (XSS)".to_string(),
+                description: "Unsanitized user text rendered in JSX".to_string(),
+                fix_suggestion: "Escape output".to_string(),
+                evidence: Some(Evidence {
+                    file: "src/components/Table.tsx".to_string(),
+                    line_start: Some(249),
+                    line_end: Some(249),
+                    snippet: Some("<td>{item.note}</td>".to_string()),
+                    rule_id: None,
+                    verified: true,
+                }),
+            },
+            Finding {
+                id: "SEC-006".to_string(),
+                severity: Severity::P1,
+                source: FindingSource::Ai,
+                category: FindingCategory::Security,
+                file: "src/components/Preview.tsx".to_string(),
+                line: Some(12),
+                title: "XSS via raw HTML".to_string(),
+                description: "Injects raw HTML".to_string(),
+                fix_suggestion: "Sanitize with DOMPurify".to_string(),
+                evidence: Some(Evidence {
+                    file: "src/components/Preview.tsx".to_string(),
+                    line_start: Some(12),
+                    line_end: Some(12),
+                    snippet: Some("<div dangerouslySetInnerHTML={{ __html: html }} />".to_string()),
+                    rule_id: None,
+                    verified: true,
+                }),
+            },
+        ];
+
+        post_filter_findings(&mut findings, &manifest);
+        assert_eq!(findings[0].severity, Severity::P3);
+        assert!(findings[0].description.contains("auto-escapes HTML"));
+        assert_eq!(findings[1].severity, Severity::P1);
     }
 }

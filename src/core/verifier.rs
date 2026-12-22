@@ -9,20 +9,23 @@ const LINE_TOLERANCE: usize = 2;
 pub struct VerificationSummary {
     pub verified_count: usize,
     pub unverified_count: usize,
+    pub dropped_hallucinated_count: usize,
 }
 
 /// 0-Token Receipt Verifier (§4.5):
-/// Verifies every finding and test case against real files on disk within `project_root`
-/// so hallucinated file paths, line numbers, or code snippets are stamped `[UNVERIFIED]`.
+/// Verifies every finding and test case against real files on disk within `project_root`.
+/// AI findings referencing nonexistent or out-of-root files are dropped outright, and AI findings
+/// missing a verbatim snippet are marked `[UNVERIFIED]` and capped at `P3`.
 pub fn verify_receipts(
     project_root: &Path,
-    findings: &mut [Finding],
+    findings: &mut Vec<Finding>,
     test_cases: &mut [TestCase],
 ) -> VerificationSummary {
     let canonical_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let mut summary = VerificationSummary::default();
+    let mut kept = Vec::with_capacity(findings.len());
 
-    for finding in findings.iter_mut() {
+    for mut finding in findings.drain(..) {
         let mut ev = finding.evidence.take().unwrap_or_else(|| Evidence {
             file: finding.file.clone(),
             line_start: finding.line,
@@ -36,7 +39,13 @@ pub fn verify_receipts(
         }
 
         let is_static = finding.source == FindingSource::Static;
-        ev.verified = verify_evidence(&canonical_root, &mut ev, is_static);
+        // Drop hallucinated AI findings whose cited file does not exist inside the project root.
+        if !is_static && !file_exists_in_root(&canonical_root, &ev.file) {
+            summary.dropped_hallucinated_count += 1;
+            continue;
+        }
+
+        ev.verified = verify_evidence(&canonical_root, &mut ev, is_static, !is_static);
         if ev.verified {
             if ev.line_start.is_some() {
                 finding.line = ev.line_start;
@@ -50,7 +59,9 @@ pub fn verify_receipts(
             summary.unverified_count += 1;
         }
         finding.evidence = Some(ev);
+        kept.push(finding);
     }
+    *findings = kept;
 
     for tc in test_cases.iter_mut() {
         let mut ev = tc.evidence.take().unwrap_or_else(|| Evidence {
@@ -65,7 +76,7 @@ pub fn verify_receipts(
             ev.file = tc.target_file.clone();
         }
 
-        ev.verified = verify_evidence(&canonical_root, &mut ev, false);
+        ev.verified = verify_evidence(&canonical_root, &mut ev, false, false);
         if ev.verified {
             summary.verified_count += 1;
         } else {
@@ -77,7 +88,29 @@ pub fn verify_receipts(
     summary
 }
 
-fn verify_evidence(canonical_root: &Path, ev: &mut Evidence, is_static: bool) -> bool {
+fn file_exists_in_root(canonical_root: &Path, raw_file: &str) -> bool {
+    let trimmed = raw_file.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = PathBuf::from(trimmed);
+    let candidate = if p.is_absolute() {
+        p
+    } else {
+        canonical_root.join(p)
+    };
+    let Ok(canon_file) = fs::canonicalize(&candidate) else {
+        return false;
+    };
+    canon_file.starts_with(canonical_root) && canon_file.is_file()
+}
+
+fn verify_evidence(
+    canonical_root: &Path,
+    ev: &mut Evidence,
+    is_static: bool,
+    require_snippet: bool,
+) -> bool {
     let raw_file = ev.file.trim();
     if raw_file.is_empty() {
         return false;
@@ -123,12 +156,12 @@ fn verify_evidence(canonical_root: &Path, ev: &mut Evidence, is_static: bool) ->
     }
 
     let Some(ref snip) = ev.snippet else {
-        // Without a snippet, valid file (and in-bounds line number if given) passes.
-        return true;
+        // AI security/bug findings MUST include a verbatim snippet to be considered verified.
+        return !require_snippet;
     };
     let needle = normalize_ws(snip);
     if needle.is_empty() {
-        return true;
+        return !require_snippet;
     }
 
     let (start_idx, end_idx) = match ev.line_start {
@@ -221,6 +254,8 @@ mod tests {
             make_finding("src/auth.rs", Some(2), Some("!token.is_empty()")),
             make_finding("src/auth.rs", Some(99), Some("!token.is_empty()")),
             make_finding("src/auth.rs", Some(2), Some("eval(user_input)")),
+            make_finding("src/auth.rs", Some(2), None),
+            make_finding("logo.svg", Some(1000), Some("M16.5107")),
             make_finding("../outside.rs", Some(1), Some("outside_secret")),
         ];
         let mut tests = vec![TestCase {
@@ -234,13 +269,16 @@ mod tests {
         }];
 
         let summary = verify_receipts(&repo, &mut findings, &mut tests);
+        assert_eq!(summary.dropped_hallucinated_count, 2, "nonexistent & out-of-root AI files must be dropped");
+        assert_eq!(findings.len(), 4);
         assert!(findings[0].evidence.as_ref().unwrap().verified);
+        assert_eq!(findings[0].severity, Severity::P1);
         assert!(!findings[1].evidence.as_ref().unwrap().verified);
         assert_eq!(findings[1].severity, Severity::P3, "unverified AI finding must be capped at P3");
         assert!(!findings[2].evidence.as_ref().unwrap().verified);
         assert_eq!(findings[2].severity, Severity::P3, "unverified AI finding must be capped at P3");
         assert!(!findings[3].evidence.as_ref().unwrap().verified);
-        assert_eq!(findings[3].severity, Severity::P3, "unverified AI finding must be capped at P3");
+        assert_eq!(findings[3].severity, Severity::P3, "AI finding without snippet must be [UNVERIFIED]/P3");
         assert!(tests[0].evidence.as_ref().unwrap().verified);
         assert_eq!(summary.verified_count, 2);
         assert_eq!(summary.unverified_count, 3);

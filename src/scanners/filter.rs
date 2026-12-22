@@ -1,0 +1,281 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::identity::normalize_canonical_path;
+use crate::reporters::model::Finding;
+
+const IGNORED_DIRS: &[&str] = &[
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+    ".turbo",
+    ".vercel",
+    "coverage",
+];
+
+const PUBLIC_CLIENT_KEY_PREFIXES: &[&str] = &[
+    "NEXT_PUBLIC_",
+    "VITE_",
+    "EXPO_PUBLIC_",
+    "PUBLIC_",
+];
+
+const PLACEHOLDER_MARKERS: &[&str] = &[
+    "...",
+    "<your",
+    "your_",
+    "placeholder",
+    "example",
+    "changeme",
+    "dummy",
+    "xxx",
+];
+
+/// Filters deterministic 0-token static scanner findings before they enter prompts or reports:
+/// 1. Drops build/cache dirs (`.next/`, `node_modules/`, `dist/`, etc.) and `.env.local` / `.env.*.local`.
+/// 2. Drops gitignored paths via a single batched `git check-ignore --stdin` (non-OSV findings).
+/// 3. Enforces `--diff` Hop 0 scope (non-OSV findings).
+/// 4. Drops obvious Gitleaks public client keys (`NEXT_PUBLIC_*`, `VITE_*`, etc.) and doc/example placeholders.
+pub fn filter_static_findings(
+    project_root: &Path,
+    mut findings: Vec<Finding>,
+    diff_hop0_files: Option<&HashSet<String>>,
+) -> Vec<Finding> {
+    if findings.is_empty() {
+        return findings;
+    }
+
+    let root_norm = normalize_root_str(project_root);
+    for f in &mut findings {
+        let rel = normalize_rel_path(&f.file, &root_norm);
+        f.file = rel.clone();
+        if let Some(ref mut ev) = f.evidence {
+            ev.file = normalize_rel_path(&ev.file, &root_norm);
+        }
+    }
+
+    let candidate_paths: Vec<String> = findings
+        .iter()
+        .filter(|f| !f.id.starts_with("OSV-"))
+        .map(|f| f.file.clone())
+        .collect();
+    let gitignored = batch_git_check_ignore(project_root, &candidate_paths);
+
+    findings
+        .into_iter()
+        .filter(|f| {
+            let is_osv = f.id.starts_with("OSV-");
+            let rel = f.file.as_str();
+            let rel_lower = rel.to_ascii_lowercase();
+
+            if is_ignored_build_or_local_env(rel) {
+                return false;
+            }
+            if !is_osv && gitignored.contains(&rel_lower) {
+                return false;
+            }
+            if !is_osv {
+                if let Some(allowed) = diff_hop0_files {
+                    if !allowed.contains(&rel_lower) {
+                        return false;
+                    }
+                }
+            }
+            if f.id.starts_with("GITLEAKS-") && is_gitleaks_noise(project_root, rel, f.line) {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+fn normalize_root_str(project_root: &Path) -> String {
+    let canon = fs::canonicalize(project_root)
+        .map(|p| normalize_canonical_path(&p))
+        .unwrap_or_else(|_| project_root.to_string_lossy().into_owned());
+    canon.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+fn normalize_rel_path(raw: &str, root_norm: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let root_lower = root_norm.to_ascii_lowercase();
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    if let Some(stripped) = cleaned_lower.strip_prefix(&root_lower) {
+        if stripped.is_empty() {
+            return String::new();
+        }
+        if stripped.starts_with('/') {
+            let offset = root_norm.len() + 1;
+            return cleaned[offset..].to_string();
+        }
+    }
+    cleaned.trim_start_matches("./").to_string()
+}
+
+fn is_ignored_build_or_local_env(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let mut parts = lower.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_some() && IGNORED_DIRS.contains(&seg) {
+            return true;
+        }
+        if parts.peek().is_none() {
+            if seg == ".env.local" || (seg.starts_with(".env.") && seg.ends_with(".local")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn batch_git_check_ignore(project_root: &Path, paths: &[String]) -> HashSet<String> {
+    let mut ignored = HashSet::new();
+    if paths.is_empty() {
+        return ignored;
+    }
+
+    let mut child = match Command::new("git")
+        .args(["check-ignore", "--stdin"])
+        .current_dir(project_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return ignored,
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        for p in paths {
+            let _ = writeln!(stdin, "{}", p.replace('\\', "/"));
+        }
+    }
+
+    let Ok(output) = child.wait_with_output() else {
+        return ignored;
+    };
+    // git check-ignore exits 0 (some ignored) or 1 (none ignored); ignore other fatal errors (e.g. not a git repo).
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return ignored;
+    }
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim().replace('\\', "/").to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            ignored.insert(trimmed);
+        }
+    }
+    ignored
+}
+
+fn is_gitleaks_noise(project_root: &Path, rel: &str, line_opt: Option<usize>) -> bool {
+    let Some(line_no) = line_opt.filter(|&n| n > 0) else {
+        return false;
+    };
+    let Ok(content) = fs::read_to_string(project_root.join(rel)) else {
+        return false;
+    };
+    let Some(line) = content.lines().nth(line_no - 1) else {
+        return false;
+    };
+
+    if PUBLIC_CLIENT_KEY_PREFIXES.iter().any(|p| line.contains(p)) {
+        return true;
+    }
+
+    let lower_rel = rel.to_ascii_lowercase();
+    let file_name = lower_rel.rsplit('/').next().unwrap_or(&lower_rel);
+    let is_doc_or_example = file_name.contains(".env.example")
+        || file_name.contains(".env.sample")
+        || file_name.contains(".env.template")
+        || file_name.ends_with(".md");
+    if is_doc_or_example {
+        let lower_line = line.to_ascii_lowercase();
+        if PLACEHOLDER_MARKERS.iter().any(|m| lower_line.contains(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reporters::model::{FindingCategory, FindingSource, Severity};
+    use tempfile::tempdir;
+
+    fn mk_finding(id: &str, file: &str, line: Option<usize>) -> Finding {
+        Finding {
+            id: id.to_string(),
+            severity: Severity::P0,
+            source: FindingSource::Static,
+            category: FindingCategory::Security,
+            file: file.to_string(),
+            line,
+            title: id.to_string(),
+            description: "desc".to_string(),
+            fix_suggestion: "fix".to_string(),
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn filters_build_dirs_gitignored_diff_scope_public_keys_and_doc_placeholders() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(root).status().unwrap().success());
+        fs::write(root.join(".gitignore"), ".next/\n.env.local\nignored.ts\n").unwrap();
+        fs::create_dir_all(root.join(".next/cache")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let fake_aiza = format!("{}{}", "AIza", "SyFakePublicKey1234567890");
+        let fake_real = format!("{}{}", "ghp", "_fakeRealSecret1234567890abcdef");
+        let fake_pem = format!("{} {}...", "DUMMY", "KEY_HEADER");
+        fs::write(root.join(".next/cache/manifest.json"), r#"{"k":"v"}"#).unwrap();
+        fs::write(root.join(".env.local"), "PRIVATE_KEY=real\n").unwrap();
+        fs::write(root.join("ignored.ts"), format!("const t = '{fake_real}';\n")).unwrap();
+        fs::write(root.join(".env.example"), format!("PRIVATE_KEY=\"{fake_pem}\"\n")).unwrap();
+        fs::write(root.join("README.md"), "token = \"placeholder...\"\n").unwrap();
+        fs::write(root.join("src/client.ts"), format!("NEXT_PUBLIC_FIREBASE_API_KEY={fake_aiza}\n")).unwrap();
+        fs::write(root.join("src/real.ts"), format!("const t = '{fake_real}';\n")).unwrap();
+        fs::write(root.join("src/other.ts"), format!("const t = '{fake_real}';\n")).unwrap();
+
+        let input = vec![
+            mk_finding("GITLEAKS-001", ".next/cache/manifest.json", Some(1)),
+            mk_finding("GITLEAKS-002", ".env.local", Some(1)),
+            mk_finding("GITLEAKS-003", "ignored.ts", Some(1)),
+            mk_finding("GITLEAKS-004", ".env.example", Some(1)),
+            mk_finding("GITLEAKS-005", "README.md", Some(1)),
+            mk_finding("GITLEAKS-006", "src/client.ts", Some(1)),
+            mk_finding("GITLEAKS-007", "src/real.ts", Some(1)),
+            mk_finding("GITLEAKS-008", "src/other.ts", Some(1)),
+            mk_finding("OSV-001", "package-lock.json", None),
+        ];
+
+        let mut allowed = HashSet::new();
+        allowed.insert(".env.example".to_string());
+        allowed.insert("readme.md".to_string());
+        allowed.insert("src/client.ts".to_string());
+        allowed.insert("src/real.ts".to_string());
+
+        let out = filter_static_findings(root, input, Some(&allowed));
+        let ids: Vec<&str> = out.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["GITLEAKS-007", "OSV-001"]);
+    }
+}

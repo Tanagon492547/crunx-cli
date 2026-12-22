@@ -13,15 +13,43 @@ fn phase1_mvp_end_to_end_scan_isolated_report_and_mascot() {
 
     // `--focus all` executes 2 micro-tasks: (1) Security & Bug, (2) Edge Test Cases.
     let replies = vec![
-        r#"{"findings":[{"id":"SEC-01","severity":"P1","source":"ai","category":"security","file":"src/cli/init.rs","line":10,"title":"Validate overwrite flag","description":"Confirm force behavior","fix_suggestion":"Document --force clearly"}],"test_cases":[]}"#.to_string(),
+        r#"{"findings":[{"id":"SEC-01","severity":"P1","source":"ai","category":"security","file":"src/cli/init.rs","line":1,"title":"Validate overwrite flag","description":"Confirm force behavior","fix_suggestion":"Document --force clearly","evidence":{"file":"src/cli/init.rs","line_start":1,"line_end":1,"snippet":"use anyhow::Result;"}}],"test_cases":[]}"#.to_string(),
         r#"{"findings":[],"test_cases":[{"title":"Init refuses overwrite without force","target_file":"src/cli/init.rs","scenario_type":"negative","steps":["Run init twice"],"expected_result":"Second run returns error","code_snippet":null}]}"#.to_string(),
     ];
 
     let server = thread::spawn(move || {
         for inner in replies {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 32768];
-            let _ = stream.read(&mut buf);
+            // Drain the full HTTP request before responding so Windows Winsock does not RST large POST bodies.
+            let mut buf = [0u8; 65536];
+            let mut received = Vec::new();
+            let mut expected_total: Option<usize> = None;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header = String::from_utf8_lossy(&received[..pos]);
+                                let cl = header
+                                    .lines()
+                                    .find_map(|l| {
+                                        let lower = l.to_ascii_lowercase();
+                                        lower
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + cl);
+                            }
+                        }
+                        if expected_total.is_some_and(|t| received.len() >= t) {
+                            break;
+                        }
+                    }
+                }
+            }
 
             let payload = serde_json::json!({
                 "model": "qwen2.5-coder:7b",

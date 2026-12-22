@@ -27,7 +27,7 @@ use crate::reporters::fs_guard::{ensure_safe_reports_dir, write_isolated_report}
 use crate::reporters::markdown::MarkdownReporter;
 use crate::reporters::model::{Finding, FindingCategory, FindingSource, Severity};
 use crate::reporters::Reporter;
-use crate::scanners::run_enabled_scanners_async;
+use crate::scanners::{filter_static_findings, run_enabled_scanners_async};
 use crate::server::dto::{RemoteCodeNode, SubmitJobRequest};
 
 pub struct ScanOptions {
@@ -173,7 +173,23 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .map(|p| if p.is_absolute() { p.clone() } else { project_root.join(p) })
         .unwrap_or_else(|| project_root.clone());
     let static_batch = run_enabled_scanners_async(&static_target, &effective.project.scanners).await;
-    let static_findings = static_batch.all_findings();
+    let diff_hop0_set: Option<std::collections::HashSet<String>> = if opts.diff {
+        Some(
+            graph
+                .nodes
+                .iter()
+                .filter(|n| n.hop == 0)
+                .map(|n| n.rel_path.to_ascii_lowercase())
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let static_findings = filter_static_findings(
+        &project_root,
+        static_batch.all_findings(),
+        diff_hop0_set.as_ref(),
+    );
     if !opts.quiet {
         let missing: Vec<&str> = crate::scanners::probe_scanners(&effective.project.scanners.enabled)
             .into_iter()
@@ -398,13 +414,24 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                 diff_source: None,
                 enclosing_overflow: graph.enclosing_overflow.clone(),
             };
+            let batch_static = if bi == 0 { static_findings.clone() } else { Vec::new() };
+            let actual_chunks = plan_micro_tasks(
+                &brief,
+                &invariants,
+                &batch_static,
+                &batch_graph,
+                opts.focus,
+                budget,
+            )
+            .len()
+            .max(1);
             let job_id = if let Some(ref qm) = queue_opt {
                 let outcome = qm.enqueue(&NewJobRequest {
                     project_id: project_id.clone(),
                     actor: actor.name.clone(),
                     project_name: project_name.clone(),
                     target: batch_scope.clone(),
-                    total_chunks: batch.estimated_chunks.max(1),
+                    total_chunks: actual_chunks,
                 })?;
                 outcome.ticket().job_id.clone()
             } else {
@@ -424,7 +451,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                     quiet: opts.quiet,
                     brief: brief.clone(),
                     graph: batch_graph,
-                    static_findings: if bi == 0 { static_findings.clone() } else { Vec::new() },
+                    static_findings: batch_static,
                     verify_root: Some(project_root.clone()),
                     report_root: project_root.clone(),
                 },
