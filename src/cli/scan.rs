@@ -40,12 +40,17 @@ pub struct ScanOptions {
     pub format: ReportFormat,
     pub ephemeral: bool,
     pub fail_on: Option<FailOnSeverity>,
+    pub detach: bool,
     pub quiet: bool,
     pub actor: Option<String>,
     pub root: Option<PathBuf>,
 }
 
 pub async fn execute(opts: ScanOptions) -> Result<()> {
+    if opts.detach && (opts.dry_run || opts.fail_on.is_some()) {
+        bail!("`--detach` (`-d`) cannot be combined with `--dry-run` or `--fail-on`.");
+    }
+
     let (project_root, effective) = load_effective_for_root(opts.root.clone())?;
 
     if !opts.dry_run && !opts.ephemeral {
@@ -77,11 +82,17 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         }
     }
 
-    let budget = effective.machine.budget.default_context_tokens;
+    let remote_limits = if let Some(ref server_url) = effective.machine.server_url {
+        Some(remote::fetch_server_limits(server_url).await)
+    } else {
+        None
+    };
+    let budget = remote_limits
+        .and_then(|l| l.context_budget_tokens)
+        .unwrap_or(effective.machine.budget.default_context_tokens);
     let plan = plan_micro_tasks(&brief, &invariants, &[], &graph, opts.focus, budget);
     let tasks_per_group = focus_to_tasks(opts.focus).len().max(1);
-    let (batch_chunk_cap, batch_byte_cap) = if let Some(ref server_url) = effective.machine.server_url {
-        let lim = remote::fetch_server_limits(server_url).await;
+    let (batch_chunk_cap, batch_byte_cap) = if let Some(lim) = remote_limits {
         (lim.max_chunks_per_job, (lim.max_request_mb * 1024 * 1024 * 3) / 4)
     } else {
         (effective.machine.queue.max_chunks_per_job, 8 * 1024 * 1024)
@@ -127,6 +138,11 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
 
     if graph.nodes.is_empty() {
         bail!("No supported source files matched the scan scope.");
+    }
+
+    // Detached background mode: Standalone or Remote multi-batch spawns a detached OS child process.
+    if opts.detach && (effective.machine.server_url.is_none() || batches.len() > 1) {
+        return spawn_detached_self(&opts, &project_root, &effective);
     }
 
     if !opts.quiet {
@@ -231,6 +247,28 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                     .collect(),
                 static_findings: if bi == 0 { static_findings.clone() } else { Vec::new() },
             };
+
+            if opts.detach {
+                let ticket = remote::submit_job_detached(server_url, &token, &remote_req).await?;
+                remote::save_last_remote_job(&project_id, &ticket.job_id);
+                if opts.quiet {
+                    println!("{}", ticket.job_id);
+                } else {
+                    println!(
+                        "{} `{}` ({}: position #{}, {} micro-tasks)",
+                        "[crux remote] Detached job".bold().cyan(),
+                        ticket.job_id.bold().green(),
+                        ticket.status,
+                        ticket.position,
+                        ticket.micro_tasks
+                    );
+                    println!("  Follow logs  : crux logs -f {}", ticket.job_id);
+                    println!("  View queue   : crux ps -a");
+                    println!("  Fetch report : crux report {}", ticket.job_id);
+                    println!("  Stop job     : crux stop {}", ticket.job_id);
+                }
+                return Ok(());
+            }
 
             match remote::submit_and_wait(
                 server_url,
@@ -576,4 +614,84 @@ fn print_dry_run_summary(
             confirm_threshold
         );
     }
+}
+
+fn spawn_detached_self(
+    opts: &ScanOptions,
+    project_root: &std::path::Path,
+    effective: &crate::config::EffectiveConfig,
+) -> Result<()> {
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe()?;
+    let log_dir = effective
+        .db_path
+        .parent()
+        .map(|p| p.join("logs"))
+        .unwrap_or_else(|| PathBuf::from(".crux/logs"));
+    std::fs::create_dir_all(&log_dir)?;
+    crate::fs_perm::enforce_owner_only_dir(&log_dir);
+    let log_path = log_dir.join(format!("scan-{}.log", Utc::now().format("%Y%m%d-%H%M%S")));
+    let log_file = std::fs::File::create(&log_path)?;
+    crate::fs_perm::enforce_owner_only_file(&log_path);
+    let log_err = log_file.try_clone()?;
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("--root").arg(project_root);
+    if let Some(ref actor) = opts.actor {
+        cmd.arg("--actor").arg(actor);
+    }
+    if opts.quiet {
+        cmd.arg("--quiet");
+    }
+    cmd.arg("scan");
+    if let Some(ref target) = opts.target {
+        cmd.arg(target);
+    }
+    if opts.diff {
+        cmd.arg("--diff");
+    }
+    if let Some(ref base) = opts.diff_base {
+        cmd.arg("--base").arg(base);
+    }
+    cmd.arg("--focus").arg(opts.focus.as_str());
+    cmd.arg("--route").arg(opts.route.as_str());
+    cmd.arg("--format").arg(match opts.format {
+        ReportFormat::Md => "md",
+        ReportFormat::Json => "json",
+    });
+    if opts.ephemeral {
+        cmd.arg("--ephemeral");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+        cmd.creation_flags(0x0000_0200 | 0x0000_0008);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd.spawn()?;
+    if opts.quiet {
+        println!("{}\t{}", child.id(), log_path.display());
+    } else {
+        println!(
+            "{} (PID {}, log: {})",
+            "[crux] Detached scan started".bold().cyan(),
+            child.id().to_string().bold().green(),
+            log_path.display()
+        );
+        println!("  View queue   : crux ps -a");
+        println!("  Follow logs  : crux logs -f");
+        println!("  Fetch report : crux report latest");
+    }
+    Ok(())
 }

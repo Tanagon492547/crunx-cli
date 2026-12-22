@@ -8,8 +8,9 @@ use crate::config::{
 };
 use crate::hardware::scanner::scan_hardware_default;
 use crate::hardware::{
-    compute_recommended_local_timeout_sec, compute_recommended_max_chunks_per_job,
-    compute_recommended_ram_headroom_percent, ollama_parallel_advisory,
+    compute_recommended_context_budget, compute_recommended_local_timeout_sec,
+    compute_recommended_max_chunks_per_job, compute_recommended_ram_headroom_percent,
+    ollama_parallel_advisory,
 };
 
 pub async fn execute(
@@ -22,6 +23,7 @@ pub async fn execute(
     let auto_ram_headroom = compute_recommended_ram_headroom_percent(profile.total_ram_mb);
     let auto_timeout = compute_recommended_local_timeout_sec(profile.vram_total_mb);
     let auto_max_chunks = compute_recommended_max_chunks_per_job(profile.vram_total_mb);
+    let (auto_ctx_budget, auto_num_ctx) = compute_recommended_context_budget(profile.vram_total_mb);
     let installed_models = crate::providers::ollama::probe_ollama_models("http://127.0.0.1:11434/v1").await;
     let recommended_model = pick_recommended_ollama_model(&installed_models, profile.vram_total_mb);
     let config_path = default_machine_config_path()?;
@@ -31,9 +33,11 @@ pub async fn execute(
     cfg.hardware.max_concurrency = ConcurrencySetting::Auto("auto".to_string());
     cfg.hardware.ram_headroom_percent = auto_ram_headroom;
     cfg.queue.max_chunks_per_job = auto_max_chunks;
+    cfg.budget.default_context_tokens = auto_ctx_budget;
     if let Some(p) = cfg.providers.get_mut("local_main") {
         if p.provider_type == ProviderType::OpenaiCompatible {
             p.timeout_sec = Some(auto_timeout);
+            p.num_ctx = Some(auto_num_ctx);
             if let Some(ref mdl) = recommended_model {
                 p.model = mdl.clone();
             }
@@ -51,9 +55,11 @@ pub async fn execute(
         existing.hardware.max_concurrency = ConcurrencySetting::Auto("auto".to_string());
         existing.hardware.ram_headroom_percent = auto_ram_headroom;
         existing.queue.max_chunks_per_job = auto_max_chunks;
+        existing.budget.default_context_tokens = auto_ctx_budget;
         if let Some(p) = existing.providers.get_mut("local_main") {
             if p.provider_type == ProviderType::OpenaiCompatible {
                 p.timeout_sec = Some(auto_timeout);
+                p.num_ctx = Some(auto_num_ctx);
             }
         }
         save_machine_config(&config_path, &existing, true)?;
@@ -93,6 +99,10 @@ pub async fn execute(
         println!("  RAM Guard : {}% headroom", auto_ram_headroom);
         println!("  Timeout   : {}s per local chunk (editable in config.toml)", auto_timeout);
         println!("  Batch Cap : {} chunks/job (editable in config.toml)", auto_max_chunks);
+        println!(
+            "  Context   : {} prompt / {} num_ctx (VRAM-tuned, editable in config.toml)",
+            auto_ctx_budget, auto_num_ctx
+        );
         if let Some(ref mdl) = recommended_model {
             println!("  Model     : {} (auto-matched from local Ollama)", mdl.green());
         } else if !installed_models.is_empty() {

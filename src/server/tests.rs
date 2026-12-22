@@ -518,6 +518,7 @@ async fn server_supports_remote_cancel_stats_feedback_and_health_limits() {
         .unwrap();
     assert!(h["max_chunks_per_job"].as_u64().unwrap() >= 1);
     assert_eq!(h["max_request_mb"].as_u64().unwrap(), 2);
+    assert!(h["context_budget_tokens"].as_u64().unwrap() >= 2048);
     assert_eq!(h["active_model"].as_str(), Some("mock:7b"));
 
     // 2. Submit job -> bob cannot cancel alice's job (UE-02 403), alice CAN cancel (200)
@@ -725,4 +726,85 @@ async fn cancel_aborts_inflight_llm_request_immediately() {
         .expect("mock LLM should see socket disconnect within 2s after cancel")
         .expect("eof oneshot dropped");
     assert!(eof_seen);
+}
+
+#[tokio::test]
+async fn status_check_without_report_preserves_ephemeral_report() {
+    let dir = tempdir().unwrap();
+    let (llm_url, _llm) = spawn_mock_llm().await;
+    let (base, _) = spawn_test_server(dir.path(), llm_url, 30, 2, true).await;
+    let client = Client::new();
+
+    let submit = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&sample_req("proj-a", "alice", "fn eph() {}"))
+        .send()
+        .await
+        .unwrap();
+    let ticket: SubmitJobResponse = submit.json().await.unwrap();
+
+    // Poll with include_report=false until completed
+    let mut completed = false;
+    for _ in 0..40 {
+        let resp = client
+            .get(format!(
+                "{base}/api/jobs/{}?project_id=proj-a&actor=alice&include_report=false",
+                ticket.job_id
+            ))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let st: crate::server::dto::JobStatusResponse = resp.json().await.unwrap();
+        assert!(st.report.is_none(), "include_report=false must not include report");
+        if st.status == "completed" {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(completed, "job should reach completed status");
+
+    // Second include_report=false still returns 200 OK with report=null (not consumed!)
+    let check2 = client
+        .get(format!(
+            "{base}/api/jobs/{}?project_id=proj-a&actor=alice&include_report=false",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check2.status(), StatusCode::OK);
+    let st2: crate::server::dto::JobStatusResponse = check2.json().await.unwrap();
+    assert_eq!(st2.status, "completed");
+    assert!(st2.report.is_none());
+
+    // Fetch with include_report=true -> returns full report once
+    let fetch1 = client
+        .get(format!(
+            "{base}/api/jobs/{}?project_id=proj-a&actor=alice&include_report=true",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetch1.status(), StatusCode::OK);
+    let st_full: crate::server::dto::JobStatusResponse = fetch1.json().await.unwrap();
+    assert!(st_full.report.is_some());
+
+    // Subsequent fetch with include_report=true -> 410 Gone
+    let fetch2 = client
+        .get(format!(
+            "{base}/api/jobs/{}?project_id=proj-a&actor=alice&include_report=true",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetch2.status(), StatusCode::GONE);
 }

@@ -190,7 +190,20 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
         Err(e) => return wrap_tool_json(json!({ "status": "ACCESS_DENIED", "reason": e.to_string() }), true),
     };
 
-    let budget = effective.machine.budget.default_context_tokens;
+    let budget = if let Some(ref server_url) = effective
+        .machine
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::cli::remote::fetch_server_limits(server_url)
+            .await
+            .context_budget_tokens
+            .unwrap_or(effective.machine.budget.default_context_tokens)
+    } else {
+        effective.machine.budget.default_context_tokens
+    };
     let plan = plan_micro_tasks(&brief, &invariants, &[], &graph, focus, budget);
 
     match evaluate_start_scan_guardrails(&GuardrailInput {

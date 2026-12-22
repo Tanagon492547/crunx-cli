@@ -118,6 +118,15 @@ pub fn compute_recommended_max_chunks_per_job(vram_total_mb: Option<u64>) -> usi
     }
 }
 
+/// Auto-tunes `(default_context_tokens, ollama_num_ctx)` together based on detected GPU VRAM.
+pub fn compute_recommended_context_budget(vram_total_mb: Option<u64>) -> (usize, usize) {
+    match vram_total_mb {
+        Some(v) if v >= 20_480 => (12_288, 16_384),
+        Some(v) if v >= 8_192 => (8_192, 10_240),
+        _ => (6_144, 8_192),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +204,10 @@ mod tests {
         assert_eq!(compute_recommended_max_chunks_per_job(Some(4_096)), 15);
         assert_eq!(compute_recommended_max_chunks_per_job(Some(12_288)), 30);
         assert_eq!(compute_recommended_max_chunks_per_job(Some(24_576)), 60);
+
+        assert_eq!(compute_recommended_context_budget(None), (6_144, 8_192));
+        assert_eq!(compute_recommended_context_budget(Some(4_096)), (6_144, 8_192));
+        assert_eq!(compute_recommended_context_budget(Some(12_288)), (8_192, 10_240));
+        assert_eq!(compute_recommended_context_budget(Some(24_576)), (12_288, 16_384));
     }
 }

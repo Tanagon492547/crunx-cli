@@ -54,10 +54,16 @@ impl Drop for RunningTaskGuard {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JobOwnerQuery {
     pub project_id: String,
     pub actor: String,
+    #[serde(default = "default_true")]
+    pub include_report: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,7 +83,8 @@ pub async fn health(State(state): State<Arc<ServerState>>) -> impl IntoResponse 
             "version": env!("CARGO_PKG_VERSION"),
             "active_model": active_model,
             "max_chunks_per_job": state.effective.machine.queue.max_chunks_per_job,
-            "max_request_mb": state.effective.machine.server.max_request_mb
+            "max_request_mb": state.effective.machine.server.max_request_mb,
+            "context_budget_tokens": state.effective.machine.budget.default_context_tokens
         })),
     )
 }
@@ -413,7 +420,7 @@ pub async fn get_job_status(
     }
 
     let mut report: Option<ScanReport> = None;
-    if job.status.as_str() == "completed" {
+    if query.include_report && job.status.as_str() == "completed" {
         let ephemeral_entry = {
             let mut map = state
                 .ephemeral_reports

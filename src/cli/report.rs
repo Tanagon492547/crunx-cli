@@ -1,12 +1,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
+use crate::cli::remote;
 use crate::cli::ReportFormat;
 use crate::config::load_effective_for_root;
+use crate::config::machine::resolve_client_token;
+use crate::core::stack::{detect_stack_manifest, post_filter_findings};
+use crate::core::verifier::verify_receipts;
 use crate::identity::{compute_project_id, resolve_actor};
-use crate::reporters::fs_guard::resolve_report_path;
+use crate::reporters::fs_guard::{resolve_report_path, write_isolated_report};
 use crate::reporters::markdown::MarkdownReporter;
 use crate::reporters::model::ScanReport;
 use crate::reporters::Reporter;
@@ -19,7 +23,7 @@ pub struct ReportOptions {
     pub root: Option<PathBuf>,
 }
 
-pub fn execute(opts: ReportOptions) -> Result<()> {
+pub async fn execute(opts: ReportOptions) -> Result<()> {
     let (project_root, effective) = load_effective_for_root(opts.root)?;
 
     if opts.all {
@@ -35,6 +39,70 @@ pub fn execute(opts: ReportOptions) -> Result<()> {
     let project_id = compute_project_id(&project_root);
     let actor = resolve_actor(opts.actor.as_deref(), &project_root, &effective.project);
     let format = opts.format.unwrap_or(ReportFormat::Md);
+    let remote_url = effective
+        .machine
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Remote detached workflow: auto-fetch completed report from Host, verify locally, and save.
+    if let Some(server_url) = remote_url {
+        let token = resolve_client_token(&effective.machine.server).ok();
+        let last_job = remote::load_last_remote_job(&project_id);
+
+        if opts.target == "latest" {
+            if let (Some(ref tok), Some(ref pending_id)) = (&token, &last_job) {
+                if resolve_report_path(&effective.reports_dir, &project_id, &actor.name, pending_id, "json").is_err()
+                    && resolve_report_path(&effective.reports_dir, &project_id, &actor.name, pending_id, "md").is_err()
+                {
+                    if let Some(rendered) = try_fetch_remote_report(
+                        server_url,
+                        tok,
+                        pending_id,
+                        &project_id,
+                        &actor.name,
+                        &project_root,
+                        &effective,
+                        format,
+                    )
+                    .await?
+                    {
+                        print!("{rendered}");
+                        return Ok(());
+                    }
+                }
+            }
+        } else {
+            if let Ok(local) = load_rendered_report(
+                &effective.reports_dir,
+                &project_id,
+                &actor.name,
+                &opts.target,
+                format,
+            ) {
+                print!("{local}");
+                return Ok(());
+            }
+            if let Some(ref tok) = token {
+                if let Some(rendered) = try_fetch_remote_report(
+                    server_url,
+                    tok,
+                    &opts.target,
+                    &project_id,
+                    &actor.name,
+                    &project_root,
+                    &effective,
+                    format,
+                )
+                .await?
+                {
+                    print!("{rendered}");
+                    return Ok(());
+                }
+            }
+        }
+    }
 
     let content = load_rendered_report(
         &effective.reports_dir,
@@ -45,6 +113,82 @@ pub fn execute(opts: ReportOptions) -> Result<()> {
     )?;
     print!("{content}");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_fetch_remote_report(
+    server_url: &str,
+    token: &str,
+    job_id: &str,
+    project_id: &str,
+    actor: &str,
+    project_root: &Path,
+    effective: &crate::config::EffectiveConfig,
+    format: ReportFormat,
+) -> Result<Option<String>> {
+    let st = match remote::fetch_job_status_with_report(
+        server_url, token, job_id, project_id, actor, true,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("404") || msg.contains("410") {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
+
+    match st.status.as_str() {
+        "queued" | "running" => {
+            println!(
+                "Job '{}' is still {} ({}/{} chunks, {}). Try `crux logs -f {}` or run `crux report {}` again shortly.",
+                st.job_id, st.status, st.completed_chunks, st.total_chunks, st.current_step, st.job_id, st.job_id
+            );
+            Ok(Some(String::new()))
+        }
+        "failed" | "cancelled" => {
+            if remote::load_last_remote_job(project_id).as_deref() == Some(job_id) {
+                remote::clear_last_remote_job(project_id);
+            }
+            bail!(
+                "Remote job '{}' ended with status '{}' ({}).",
+                st.job_id,
+                st.status,
+                st.current_step
+            );
+        }
+        "completed" => {
+            let Some(mut report) = st.report else {
+                return Ok(None);
+            };
+            let stack_manifest = detect_stack_manifest(project_root);
+            post_filter_findings(&mut report.findings, &stack_manifest);
+            verify_receipts(project_root, &mut report.findings, &mut report.test_cases);
+            crate::core::orchestrator::finalize_findings(&mut report.findings);
+
+            let markdown = MarkdownReporter.render(&report);
+            let _ = write_isolated_report(
+                &effective.reports_dir,
+                project_root,
+                &report,
+                &markdown,
+                false,
+                effective.machine.queue.retention_days,
+            )?;
+            if remote::load_last_remote_job(project_id).as_deref() == Some(job_id) {
+                remote::clear_last_remote_job(project_id);
+            }
+            if format == ReportFormat::Json {
+                Ok(Some(serde_json::to_string_pretty(&report)?))
+            } else {
+                Ok(Some(markdown))
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Loads a saved report, or converts `.json` -> `.md` on the fly (0 Token) when `.md` is missing.

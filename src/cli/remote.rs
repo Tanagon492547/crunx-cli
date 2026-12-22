@@ -14,6 +14,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 pub struct RemoteLimits {
     pub max_chunks_per_job: usize,
     pub max_request_mb: usize,
+    pub context_budget_tokens: Option<usize>,
 }
 
 impl Default for RemoteLimits {
@@ -21,6 +22,7 @@ impl Default for RemoteLimits {
         Self {
             max_chunks_per_job: 12,
             max_request_mb: 2,
+            context_budget_tokens: None,
         }
     }
 }
@@ -31,9 +33,10 @@ pub struct RemoteHealth {
     pub active_model: Option<String>,
     pub max_chunks_per_job: usize,
     pub max_request_mb: usize,
+    pub context_budget_tokens: Option<usize>,
 }
 
-/// Fetches server health metadata (version, active model, limits) from `GET /api/health`.
+/// Fetches server health metadata (version, active model, limits, context budget) from `GET /api/health`.
 pub async fn fetch_server_health(server_url: &str) -> Option<RemoteHealth> {
     let base = server_url.trim_end_matches('/');
     let client = Client::builder().timeout(Duration::from_secs(3)).build().ok()?;
@@ -59,6 +62,10 @@ pub async fn fetch_server_health(server_url: &str) -> Option<RemoteHealth> {
             .and_then(|v| v.as_u64())
             .map(|v| (v as usize).max(1))
             .unwrap_or(2),
+        context_budget_tokens: body
+            .get("context_budget_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).max(2048)),
     })
 }
 
@@ -69,8 +76,40 @@ pub async fn fetch_server_limits(server_url: &str) -> RemoteLimits {
         .map(|h| RemoteLimits {
             max_chunks_per_job: h.max_chunks_per_job,
             max_request_mb: h.max_request_mb,
+            context_budget_tokens: h.context_budget_tokens,
         })
         .unwrap_or_default()
+}
+
+/// Submits a redacted job to `POST /api/jobs` and returns the queue ticket immediately (detached mode).
+pub async fn submit_job_detached(
+    server_url: &str,
+    token: &str,
+    req: &SubmitJobRequest,
+) -> Result<SubmitJobResponse> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("Failed to initialize HTTP client for remote CRUX server")?;
+
+    let resp = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(token)
+        .json(req)
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server rejected job (HTTP {status}): {body}");
+    }
+
+    resp.json()
+        .await
+        .context("Failed to parse remote job ticket")
 }
 
 pub async fn submit_and_wait(
@@ -328,21 +367,80 @@ pub async fn fetch_job_status(
     project_id: &str,
     actor: &str,
 ) -> Result<JobStatusResponse> {
+    fetch_job_status_with_report(server_url, token, job_id, project_id, actor, false).await
+}
+
+pub async fn fetch_job_status_with_report(
+    server_url: &str,
+    token: &str,
+    job_id: &str,
+    project_id: &str,
+    actor: &str,
+    include_report: bool,
+) -> Result<JobStatusResponse> {
     let base = server_url.trim_end_matches('/');
     let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
     let resp = client
         .get(format!("{base}/api/jobs/{job_id}"))
         .bearer_auth(token)
-        .query(&[("project_id", project_id), ("actor", actor)])
+        .query(&[
+            ("project_id", project_id),
+            ("actor", actor),
+            ("include_report", if include_report { "true" } else { "false" }),
+        ])
         .send()
         .await
         .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if resp.status() == reqwest::StatusCode::GONE {
+        bail!(
+            "Report was already retrieved by another client (HTTP 410 Gone). Run `crux report latest` to read the saved report."
+        );
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         bail!("CRUX server status error (HTTP {status}): {body}");
     }
     resp.json().await.context("Failed to parse remote job status")
+}
+
+fn last_remote_job_path(project_id: &str) -> Option<std::path::PathBuf> {
+    let cfg_path = crate::config::default_machine_config_path().ok()?;
+    let home = cfg_path.parent()?;
+    let safe_id: String = project_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    Some(home.join("state").join(format!("last_job_{safe_id}.txt")))
+}
+
+pub fn save_last_remote_job(project_id: &str, job_id: &str) {
+    if let Some(path) = last_remote_job_path(project_id) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            crate::fs_perm::enforce_owner_only_dir(parent);
+        }
+        if std::fs::write(&path, job_id.trim().as_bytes()).is_ok() {
+            crate::fs_perm::enforce_owner_only_file(&path);
+        }
+    }
+}
+
+pub fn load_last_remote_job(project_id: &str) -> Option<String> {
+    let path = last_remote_job_path(project_id)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn clear_last_remote_job(project_id: &str) {
+    if let Some(path) = last_remote_job_path(project_id) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub async fn cancel_remote_job(

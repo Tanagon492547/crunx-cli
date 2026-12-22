@@ -24,6 +24,7 @@ Quick Start:
   Standalone (1 PC) : crux init  ->  crux scan --diff
   Host Server       : crux init  ->  crux serve --host 0.0.0.0 --ephemeral
   Client PC         : crux login http://<HOST_IP>:4815  ->  crux scan --diff
+  Background Scan   : crux scan --diff -d  ->  crux ps -a  |  crux logs -f  |  crux stop <ID>
   Switch Model      : crux model list  |  crux model set <MODEL>
   Upgraded GPU/RAM? : crux init --rescan-hardware
 
@@ -168,22 +169,33 @@ pub enum Commands {
         /// Exit non-zero if any finding is at or above this severity (for CI / git hooks)
         #[arg(long, value_enum)]
         fail_on: Option<FailOnSeverity>,
+
+        /// Submit scan in background and return immediately (Docker-style `-d`)
+        #[arg(short = 'd', long)]
+        detach: bool,
     },
 
-    /// Check progress of a specific job or the current project's active job
+    /// Check progress of a specific job or the current project's latest job (alias: `logs`)
+    #[command(visible_alias = "logs")]
     Status {
-        /// Specific job ID to inspect
+        /// Specific job ID to inspect (defaults to project's latest job)
         job_id: Option<String>,
+
+        /// Stream live status updates until finished (Ctrl+C detaches without cancelling)
+        #[arg(short = 'f', long)]
+        follow: bool,
     },
 
-    /// Display strict FIFO queue (scoped to current project by default)
+    /// Display strict FIFO queue (scoped to current project by default; alias: `ps`)
+    #[command(visible_alias = "ps")]
     Queue {
         /// Show queued jobs across all projects
-        #[arg(long)]
+        #[arg(short = 'a', long)]
         all: bool,
     },
 
-    /// Cancel a queued or running job
+    /// Cancel a queued or running job immediately (alias: `stop`)
+    #[command(visible_alias = "stop")]
     Cancel {
         /// Job ID to cancel
         job_id: String,
@@ -322,6 +334,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             format,
             ephemeral,
             fail_on,
+            detach,
         } => {
             let resolved_route = if deep { RoutingRole::DeepAudit } else { route };
             scan::execute(scan::ScanOptions {
@@ -334,14 +347,15 @@ pub async fn run(cli: Cli) -> Result<()> {
                 format,
                 ephemeral,
                 fail_on,
+                detach,
                 quiet: cli.quiet,
                 actor: cli.actor,
                 root: cli.root,
             })
             .await?;
         }
-        Commands::Status { job_id } => {
-            queue::execute_status(job_id, cli.actor, cli.root).await?;
+        Commands::Status { job_id, follow } => {
+            queue::execute_status(job_id, follow, cli.actor, cli.root).await?;
         }
         Commands::Queue { all } => {
             queue::execute_queue(all, cli.quiet, cli.actor, cli.root).await?;
@@ -389,7 +403,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             format,
             actor: cli.actor,
             root: cli.root,
-        })?,
+        })
+        .await?,
         Commands::Stats {
             me,
             leaderboard,
@@ -435,9 +450,16 @@ mod tests {
             &["crux", "logout"],
             &["crux", "doctor"],
             &["crux", "scan", "src", "--diff", "--dry-run", "--focus", "security", "--ephemeral"],
+            &["crux", "scan", "--diff", "-d"],
+            &["crux", "scan", "--diff", "--detach"],
             &["crux", "status", "job-123"],
+            &["crux", "status", "-f", "job-123"],
+            &["crux", "logs", "-f"],
             &["crux", "queue", "--all"],
+            &["crux", "ps"],
+            &["crux", "ps", "-a"],
             &["crux", "cancel", "job-123"],
+            &["crux", "stop", "job-123"],
             &["crux", "model"],
             &["crux", "model", "list"],
             &["crux", "model", "set", "qwen3:4b", "--provider", "local_main", "--role", "scan"],
