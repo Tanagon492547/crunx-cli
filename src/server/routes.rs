@@ -38,6 +38,20 @@ pub struct ServerState {
     pub server_ephemeral: bool,
     /// Ephemeral reports held strictly in RAM until fetched once (`Some` -> `take()` -> `None` => 410 Gone).
     pub ephemeral_reports: Arc<Mutex<HashMap<String, Option<ScanReport>>>>,
+    /// Abort handles for active background scan tasks so `POST /api/jobs/{id}/cancel` drops in-flight LLM requests immediately.
+    pub running_tasks: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+}
+
+struct RunningTaskGuard {
+    map: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    job_id: String,
+}
+
+impl Drop for RunningTaskGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.job_id);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,7 +289,14 @@ pub async fn submit_job(
         let project_id_bg = req.project_id.clone();
         let report_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-        tokio::spawn(async move {
+        let job_id_track = job_id_bg.clone();
+        let running_tasks_bg = Arc::clone(&state_bg.running_tasks);
+
+        let handle = tokio::spawn(async move {
+            let _task_guard = RunningTaskGuard {
+                map: running_tasks_bg,
+                job_id: job_id_bg.clone(),
+            };
             let result = execute_scan_job(
                 ScanJobSpec {
                     job_id: job_id_bg.clone(),
@@ -325,6 +346,13 @@ pub async fn submit_job(
                 }
             }
         });
+        if !handle.is_finished() {
+            let mut map = state
+                .running_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(job_id_track, handle.abort_handle());
+        }
     }
 
     (
@@ -541,14 +569,48 @@ pub async fn cancel_job(
     }
 
     match state.queue.cancel_job(&job_id, Some(&query.project_id)) {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(crate::server::dto::CancelJobResponse {
-                job_id,
-                status: "cancelled".to_string(),
-            }),
-        )
-            .into_response(),
+        Ok(true) => {
+            let aborted = {
+                let mut map = state
+                    .running_tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.remove(&job_id)
+            };
+            if let Some(handle) = aborted {
+                handle.abort();
+                tracing::info!(
+                    job_id = %job_id,
+                    "CRUX serve aborted in-flight worker task immediately"
+                );
+            }
+            if let Ok(resolved) =
+                crate::providers::routing::resolve_route(&state.effective.machine, RoutingRole::Scan)
+            {
+                if resolved.config.provider_type
+                    == crate::config::machine::ProviderType::OpenaiCompatible
+                    && resolved.config.unload_after_scan
+                {
+                    let base_url = resolved
+                        .config
+                        .base_url
+                        .clone()
+                        .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+                    let model = resolved.config.model.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::providers::ollama::unload_ollama_model(&base_url, &model).await;
+                    });
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(crate::server::dto::CancelJobResponse {
+                    job_id,
+                    status: "cancelled".to_string(),
+                }),
+            )
+                .into_response()
+        }
         Ok(false) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("Job '{job_id}' is already finished or cancelled.") })),

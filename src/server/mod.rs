@@ -89,6 +89,7 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
         poll_rate_limiter,
         server_ephemeral: ephemeral,
         ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
+        running_tasks: Arc::new(Mutex::new(HashMap::new())),
     });
 
     let app = build_router(state);

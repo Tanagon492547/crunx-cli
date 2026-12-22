@@ -84,6 +84,7 @@ async fn spawn_test_server(
         poll_rate_limiter: Arc::new(RateLimiter::new(poll_limit)),
         server_ephemeral: ephemeral,
         ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
+        running_tasks: Arc::new(Mutex::new(HashMap::new())),
     });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -278,6 +279,7 @@ async fn session_login_expiry_and_logout_lifecycle() {
         poll_rate_limiter: Arc::new(RateLimiter::new(120)),
         server_ephemeral: true,
         ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
+        running_tasks: Arc::new(Mutex::new(HashMap::new())),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -655,4 +657,70 @@ async fn server_supports_remote_cancel_stats_feedback_and_health_limits() {
         .await
         .unwrap();
     assert_eq!(after_del.entries.len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_aborts_inflight_llm_request_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    // Simulated slow Ollama server: reads the HTTP request, signals started, then waits for client disconnect (EOF).
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            let _ = eof_tx.send(false);
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let _ = started_tx.send(());
+
+        let disconnected = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut buf)).await {
+                Ok(Ok(0)) => break true,
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) => break true,
+                Err(_) => break false,
+            }
+        };
+        let _ = eof_tx.send(disconnected);
+    });
+
+    let dir = tempdir().unwrap();
+    let (base, _) = spawn_test_server(dir.path(), format!("http://{addr}/v1"), 30, 2, true).await;
+    let client = Client::new();
+
+    let submit = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&sample_req("proj-a", "alice", "fn slow() {}"))
+        .send()
+        .await
+        .unwrap();
+    let ticket: SubmitJobResponse = submit.json().await.unwrap();
+
+    // Wait until the Host worker has an active in-flight HTTP request to the mock LLM.
+    tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+        .await
+        .expect("LLM request should start within 5s")
+        .expect("oneshot sender dropped");
+
+    let cancel_resp = client
+        .post(format!(
+            "{base}/api/jobs/{}/cancel?project_id=proj-a&actor=alice",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+    // Mock LLM socket must observe EOF immediately (<2s), proving the spawned task & HTTP socket were aborted.
+    let eof_seen = tokio::time::timeout(std::time::Duration::from_secs(2), eof_rx)
+        .await
+        .expect("mock LLM should see socket disconnect within 2s after cancel")
+        .expect("eof oneshot dropped");
+    assert!(eof_seen);
 }

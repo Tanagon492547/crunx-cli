@@ -140,7 +140,7 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 | `crux feedback <FINDING_ID>` | Record (`--verdict fp\|valid\|wontfix --reason "..." [--scope project\|global] [--pattern KEY] [--model NAME]`), list (`--list`), or delete (`--delete <ID> [--all]`) team feedback stored in SQLite (auto-fills active model if omitted). |
 | `crux status [JOB_ID]` | Inspect job progress, chunk checkpoints, or `waiting_resources` status (local or remote Host). |
 | `crux queue [--all]` | View strict FIFO queue (scoped to current project by default; `--all` shows every teammate/project). |
-| `crux cancel <JOB_ID> [--all]` | Cancel a queued or running job (remote clients may cancel only their own job per `UE-02`; `--all` is local Host Admin override). |
+| `crux cancel <JOB_ID> [--all]` | Cancel a queued or running job immediately (aborts the in-flight LLM request on Host; `Ctrl+C` during remote `crux scan` auto-cancels too; remote clients may cancel only their own job per `UE-02`; `--all` is local Host Admin override). |
 | `crux report [latest\|JOB_ID]` | Read isolated `.md` / `.json` reports (token-efficient Markdown, with on-demand `.json` → `.md` conversion at 0 tokens). |
 | `crux stats` | View Token Ledger savings & Model Precision (`--me`, `--leaderboard`, `--days <N\|all>`, `--all`, local or remote Host). |
 | `crux serve` | Start the self-hosted Team HTTP daemon (`--host`, `--port`, `--ephemeral`; uses `~/.crux/server.token` or env `CRUX_SERVER_TOKEN`, exposes `/api/health` limits, `/api/stats`, `/api/feedback`, and `/api/jobs/{id}/cancel`). |

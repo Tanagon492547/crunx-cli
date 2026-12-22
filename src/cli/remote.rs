@@ -133,6 +133,8 @@ pub async fn submit_and_wait(
     let poll_url = format!("{base}/api/jobs/{}", ticket.job_id);
     let mut last_state = String::new();
     let mut last_heartbeat = Instant::now();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
         if last_progress.elapsed() >= inactivity_limit {
@@ -143,13 +145,17 @@ pub async fn submit_and_wait(
             );
         }
 
-        let status_resp = client
+        let send_fut = client
             .get(&poll_url)
             .query(&[("project_id", &req.project_id), ("actor", &req.actor)])
             .bearer_auth(token)
-            .send()
-            .await
-            .with_context(|| format!("Failed polling job '{}' on {base}", ticket.job_id))?;
+            .send();
+        let status_resp = tokio::select! {
+            res = send_fut => res.with_context(|| format!("Failed polling job '{}' on {base}", ticket.job_id))?,
+            _ = &mut ctrl_c => {
+                return Err(handle_ctrl_c_cancel(base, token, &ticket.job_id, &req.project_id, &req.actor, quiet).await);
+            }
+        };
 
         if status_resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let wait_sec = status_resp
@@ -166,7 +172,12 @@ pub async fn submit_and_wait(
             if !quiet {
                 eprintln!("[crux remote] Rate limited (HTTP 429) — retrying in {wait_sec}s...");
             }
-            tokio::time::sleep(Duration::from_secs(wait_sec).min(remaining)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(wait_sec).min(remaining)) => {}
+                _ = &mut ctrl_c => {
+                    return Err(handle_ctrl_c_cancel(base, token, &ticket.job_id, &req.project_id, &req.actor, quiet).await);
+                }
+            }
             continue;
         }
 
@@ -233,10 +244,44 @@ pub async fn submit_and_wait(
                         last_heartbeat = Instant::now();
                     }
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                    _ = &mut ctrl_c => {
+                        return Err(handle_ctrl_c_cancel(base, token, &ticket.job_id, &req.project_id, &req.actor, quiet).await);
+                    }
+                }
             }
         }
     }
+}
+
+async fn handle_ctrl_c_cancel(
+    server_url: &str,
+    token: &str,
+    job_id: &str,
+    project_id: &str,
+    actor: &str,
+    quiet: bool,
+) -> anyhow::Error {
+    if !quiet {
+        eprintln!(
+            "\n[crux remote] Interrupted (Ctrl+C) — cancelling remote job '{job_id}'..."
+        );
+    }
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        cancel_remote_job(server_url, token, job_id, project_id, actor),
+    )
+    .await;
+    if !quiet {
+        match res {
+            Ok(Ok(_)) => eprintln!("[crux remote] Cancelled remote job '{job_id}' on Host."),
+            _ => eprintln!(
+                "[crux remote] Warning: could not confirm cancel for '{job_id}'. Run `crux cancel {job_id}` if still active."
+            ),
+        }
+    }
+    anyhow::anyhow!("Remote scan '{job_id}' cancelled by user (Ctrl+C).")
 }
 
 pub async fn fetch_queue(
