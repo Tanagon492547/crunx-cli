@@ -20,7 +20,9 @@ pub fn resolve_local_imports(
         SupportedLanguage::Rust => collect_rust_candidates(file_path, source, canonical_root),
         SupportedLanguage::TypeScript
         | SupportedLanguage::Tsx
-        | SupportedLanguage::JavaScript => collect_js_ts_candidates(file_path, source),
+        | SupportedLanguage::JavaScript => {
+            collect_js_ts_candidates(file_path, source, canonical_root)
+        }
         SupportedLanguage::Python => collect_python_candidates(file_path, source),
         SupportedLanguage::Go => Vec::new(),
     };
@@ -92,32 +94,98 @@ fn collect_rust_candidates(file_path: &Path, source: &str, root: &Path) -> Vec<P
     out
 }
 
-fn collect_js_ts_candidates(file_path: &Path, source: &str) -> Vec<PathBuf> {
+fn collect_js_ts_candidates(file_path: &Path, source: &str, canonical_root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Some(parent) = file_path.parent() else {
         return out;
     };
 
     let patterns = [
-        r#"(?:import|export)\s+[^;\n]*?\s+from\s+['"](\.[^'"]+)['"]"#,
-        r#"require\(\s*['"](\.[^'"]+)['"]\s*\)"#,
+        r#"(?:import|export)\s+[^;\n]*?\s+from\s+['"]((?:\.|@/|~/)[^'"]+)['"]"#,
+        r#"require\(\s*['"]((?:\.|@/|~/)[^'"]+)['"]\s*\)"#,
     ];
+
+    let mut alias_roots: Option<Vec<PathBuf>> = None;
 
     for pat in patterns {
         if let Ok(re) = Regex::new(pat) {
             for cap in re.captures_iter(source) {
-                let rel = &cap[1];
-                let base = parent.join(rel);
-                out.push(base.clone());
-                for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs"] {
-                    out.push(base.with_extension(ext));
-                    out.push(base.join(format!("index.{ext}")));
+                let spec = &cap[1];
+                if spec.starts_with('.') {
+                    push_js_ts_base_candidates(&mut out, &parent.join(spec));
+                } else {
+                    let subpath = spec
+                        .strip_prefix("@/")
+                        .or_else(|| spec.strip_prefix("~/"))
+                        .unwrap_or(spec);
+                    let roots = alias_roots
+                        .get_or_insert_with(|| discover_alias_roots(parent, canonical_root));
+                    for base_dir in roots.iter() {
+                        push_js_ts_base_candidates(&mut out, &base_dir.join(subpath));
+                    }
                 }
             }
         }
     }
 
     out
+}
+
+fn push_js_ts_base_candidates(out: &mut Vec<PathBuf>, base: &Path) {
+    out.push(base.to_path_buf());
+    for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs"] {
+        out.push(base.with_extension(ext));
+        out.push(base.join(format!("index.{ext}")));
+    }
+}
+
+fn discover_alias_roots(start_dir: &Path, canonical_root: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let canon_start = fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let mut dir_opt = Some(canon_start.as_path());
+    let mut nearest_subapp: Option<PathBuf> = None;
+
+    while let Some(dir) = dir_opt {
+        if !dir.starts_with(canonical_root) {
+            break;
+        }
+        let tsconfig = dir.join("tsconfig.json");
+        if tsconfig.is_file() {
+            if let Ok(raw) = fs::read_to_string(&tsconfig) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(paths) = val
+                        .pointer("/compilerOptions/paths")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (k, v) in paths {
+                            if k.starts_with("@/") || k.starts_with("~/") {
+                                if let Some(arr) = v.as_array() {
+                                    for item in arr.iter().filter_map(|x| x.as_str()) {
+                                        let cleaned = item.trim_end_matches("/*").trim_end_matches('*');
+                                        roots.push(dir.join(cleaned));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if nearest_subapp.is_none() && dir.join("package.json").is_file() {
+            nearest_subapp = Some(dir.to_path_buf());
+        }
+        if dir == canonical_root {
+            break;
+        }
+        dir_opt = dir.parent();
+    }
+
+    if let Some(sub) = nearest_subapp {
+        roots.push(sub.join("src"));
+        roots.push(sub);
+    }
+    roots.push(canonical_root.join("src"));
+    roots
 }
 
 fn collect_python_candidates(file_path: &Path, source: &str) -> Vec<PathBuf> {
@@ -172,5 +240,35 @@ import { secret } from '../../outside';
         let deps = resolve_local_imports(&entry_ts, ts_src, &canon_root);
 
         assert_eq!(deps, vec![fs::canonicalize(&helper_ts).unwrap()]);
+    }
+
+    #[test]
+    fn resolves_monorepo_alias_imports_and_blocks_escape() {
+        let outer = tempdir().unwrap();
+        let outside = outer.path().join("evil.ts");
+        fs::write(&outside, "export const nope = 1;").unwrap();
+
+        let repo = outer.path().join("repo");
+        let sub = repo.join("apps/web");
+        fs::create_dir_all(sub.join("src/lib")).unwrap();
+        fs::create_dir_all(sub.join("src/components")).unwrap();
+        fs::write(sub.join("package.json"), r#"{"name":"web"}"#).unwrap();
+        fs::write(
+            sub.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        let auth = sub.join("src/lib/auth.ts");
+        fs::write(&auth, "export function check() {}\n").unwrap();
+        let comp = sub.join("src/components/card.tsx");
+        let src = r#"
+import { check } from '@/lib/auth';
+import { nope } from '@/../../../../evil';
+"#;
+        fs::write(&comp, src).unwrap();
+
+        let canon_root = fs::canonicalize(&repo).unwrap();
+        let deps = resolve_local_imports(&comp, src, &canon_root);
+        assert_eq!(deps, vec![fs::canonicalize(&auth).unwrap()]);
     }
 }

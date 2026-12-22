@@ -120,6 +120,9 @@ impl Reporter for MarkdownReporter {
             }
         }
 
+        out.push_str(
+            "\n---\n_Tip: Found a false positive or confirmed issue? Teach CRUX via `crux feedback <ID> --verdict fp|valid --reason \"...\"` (or MCP `submit_feedback`)._\n",
+        );
         out
     }
 }

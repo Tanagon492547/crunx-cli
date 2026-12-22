@@ -98,6 +98,7 @@ fn sample_graph(node_tokens: &[usize]) -> DependencyGraph {
         redactions_count: 0,
         skipped_files: 0,
         diff_source: None,
+        enclosing_overflow: Vec::new(),
     }
 }
 
@@ -189,6 +190,14 @@ async fn resumes_from_sqlite_checkpoint_and_combines_static_plus_ai() {
         })
         .unwrap();
     let job_id = enq.ticket().job_id.clone();
+
+    // Ensure target file exists on disk so the Receipt Verifier confirms AI-CACHED.
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/mod_0.rs"),
+        "pub fn demo() {\n    let a = 1;\n    let b = 2;\n    let c = a + b;\n    let _ = c;\n}\n",
+    )
+    .unwrap();
 
     // Pre-seed checkpoint for chunk 0 (Security pass) so orchestrator skips LLM call #0.
     let cached_payload = LlmScanPayload {
@@ -393,4 +402,54 @@ fn task_specific_json_schemas_split_findings_and_test_cases_with_max_items() {
     assert_eq!(tst["required"], serde_json::json!(["test_cases"]));
     assert_eq!(tst["properties"]["test_cases"]["maxItems"], 5);
     assert!(tst["properties"].get("findings").is_none());
+}
+
+#[test]
+fn classifies_file_roles_and_skips_test_files_for_security_focus() {
+    use crate::core::orchestrator::{classify_file_role, is_test_or_mock_path};
+
+    assert_eq!(
+        classify_file_role("apps/web/src/components/room-crossword-editor.tsx"),
+        "FRONTEND_UI"
+    );
+    assert_eq!(classify_file_role("src/app/api/rooms/route.ts"), "BACKEND_ENDPOINT");
+    assert_eq!(classify_file_role("src/lib/math.ts"), "SHARED_LIB");
+
+    assert!(is_test_or_mock_path("src/auth.test.ts"));
+    assert!(is_test_or_mock_path("src/__mocks__/db.ts"));
+    assert!(!is_test_or_mock_path("src/auth.ts"));
+
+    let brief = sample_brief();
+    let graph = DependencyGraph {
+        nodes: vec![
+            GraphNode {
+                rel_path: "src/auth.ts".to_string(),
+                abs_path: PathBuf::from("src/auth.ts"),
+                hop: 0,
+                estimated_tokens: 100,
+                content: "export function login() {}".to_string(),
+                is_skeleton: false,
+            },
+            GraphNode {
+                rel_path: "src/auth.test.ts".to_string(),
+                abs_path: PathBuf::from("src/auth.test.ts"),
+                hop: 0,
+                estimated_tokens: 100,
+                content: "test('login', () => {})".to_string(),
+                is_skeleton: false,
+            },
+        ],
+        raw_code_tokens: 200,
+        total_code_tokens: 200,
+        redactions_count: 0,
+        skipped_files: 0,
+        diff_source: None,
+        enclosing_overflow: Vec::new(),
+    };
+    let sec_plan = plan_micro_tasks(&brief, &[], &[], &graph, ScanFocus::Security, 4096);
+    assert_eq!(sec_plan.len(), 1);
+    assert_eq!(sec_plan[0].node_indices, vec![0]);
+
+    let test_plan = plan_micro_tasks(&brief, &[], &[], &graph, ScanFocus::Test, 4096);
+    assert_eq!(test_plan[0].node_indices.len(), 2);
 }

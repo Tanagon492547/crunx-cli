@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::reporters::model::{Evidence, Finding, FindingSource, TestCase};
+use crate::reporters::model::{Evidence, Finding, FindingSource, Severity, TestCase};
 
 const LINE_TOLERANCE: usize = 2;
 
@@ -43,6 +43,10 @@ pub fn verify_receipts(
             }
             summary.verified_count += 1;
         } else {
+            // Strict [UNVERIFIED] Gate: never allow unverified AI hallucinations to stay P0/P1/P2.
+            if !is_static && finding.severity < Severity::P3 {
+                finding.severity = Severity::P3;
+            }
             summary.unverified_count += 1;
         }
         finding.evidence = Some(ev);
@@ -232,8 +236,11 @@ mod tests {
         let summary = verify_receipts(&repo, &mut findings, &mut tests);
         assert!(findings[0].evidence.as_ref().unwrap().verified);
         assert!(!findings[1].evidence.as_ref().unwrap().verified);
+        assert_eq!(findings[1].severity, Severity::P3, "unverified AI finding must be capped at P3");
         assert!(!findings[2].evidence.as_ref().unwrap().verified);
+        assert_eq!(findings[2].severity, Severity::P3, "unverified AI finding must be capped at P3");
         assert!(!findings[3].evidence.as_ref().unwrap().verified);
+        assert_eq!(findings[3].severity, Severity::P3, "unverified AI finding must be capped at P3");
         assert!(tests[0].evidence.as_ref().unwrap().verified);
         assert_eq!(summary.verified_count, 2);
         assert_eq!(summary.unverified_count, 3);

@@ -248,6 +248,7 @@ pub async fn submit_job(
         redactions_count: 0,
         skipped_files: 0,
         diff_source: None,
+        enclosing_overflow: Vec::new(),
     };
 
     let invariants = extract_invariants(&brief.content, DEFAULT_INVARIANT_BUDGET_TOKENS);

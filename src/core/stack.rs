@@ -12,25 +12,50 @@ pub struct StackManifest {
     pub is_markdown_only_output: bool,
 }
 
-/// Scans root manifest files (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`) at 0 tokens.
+/// Scans root and monorepo sub-app manifest files (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`) at 0 tokens.
 pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
     let mut m = StackManifest::default();
+    let mut pkg_paths = vec![project_root.join("package.json")];
+    for fixed in ["frontend/package.json", "backend/package.json", "web/package.json", "api/package.json"] {
+        pkg_paths.push(project_root.join(fixed));
+    }
+    for container in ["apps", "packages"] {
+        if let Ok(entries) = fs::read_dir(project_root.join(container)) {
+            for entry in entries.flatten() {
+                let p = entry.path().join("package.json");
+                if p.is_file() {
+                    pkg_paths.push(p);
+                }
+            }
+        }
+    }
 
-    if let Ok(raw) = fs::read_to_string(project_root.join("package.json")) {
+    let push_unique = |lines: &mut Vec<String>, msg: &str| {
+        if !lines.iter().any(|l| l == msg) {
+            lines.push(msg.to_string());
+        }
+    };
+
+    for pkg_path in pkg_paths {
+        let Ok(raw) = fs::read_to_string(&pkg_path) else {
+            continue;
+        };
         let lower = raw.to_ascii_lowercase();
         if lower.contains("\"prisma\"") || lower.contains("\"@prisma/client\"") {
             m.has_prisma = true;
             m.has_typed_orm = true;
-            m.summary_lines.push(
-                "ORM: Prisma typed client (parameterized queries — DO NOT report SQLi on standard Prisma where/findMany/create calls; flag only $queryRawUnsafe or string-interpolated raw SQL).".to_string(),
+            push_unique(
+                &mut m.summary_lines,
+                "ORM: Prisma typed client (parameterized queries — DO NOT report SQLi on standard Prisma where/findMany/create calls; flag only $queryRawUnsafe or string-interpolated raw SQL).",
             );
         } else if lower.contains("\"drizzle-orm\"")
             || lower.contains("\"typeorm\"")
             || lower.contains("\"sequelize\"")
         {
             m.has_typed_orm = true;
-            m.summary_lines.push(
-                "ORM: Typed JS/TS ORM detected (parameterized by default — flag SQLi only on raw string-interpolated SQL).".to_string(),
+            push_unique(
+                &mut m.summary_lines,
+                "ORM: Typed JS/TS ORM detected (parameterized by default — flag SQLi only on raw string-interpolated SQL).",
             );
         }
 
@@ -39,15 +64,17 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
             || lower.contains("\"vue\"")
             || lower.contains("\"svelte\"")
         {
-            m.summary_lines.push(
-                "Frontend: Auto-escaped templates — flag XSS only on dangerouslySetInnerHTML, v-html, innerHTML, or unvalidated javascript: hrefs.".to_string(),
+            push_unique(
+                &mut m.summary_lines,
+                "Frontend UI (React/Next/Vue/Svelte): Auto-escaped templates & client-side only — DO NOT report missing backend auth/authorization on UI components; flag XSS only on dangerouslySetInnerHTML/v-html/innerHTML.",
             );
         }
 
         if lower.contains("@modelcontextprotocol/") {
             m.is_markdown_only_output = true;
-            m.summary_lines.push(
-                "Output: MCP server returns plain text/Markdown for AI clients, not browser HTML.".to_string(),
+            push_unique(
+                &mut m.summary_lines,
+                "Output: MCP server returns plain text/Markdown for AI clients, not browser HTML.",
             );
         }
     }
@@ -56,8 +83,9 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("sqlx") || lower.contains("diesel") || lower.contains("rusqlite") {
             m.has_typed_orm = true;
-            m.summary_lines.push(
-                "DB (Rust): Parameterized SQL crate detected — flag SQLi only on format!()/string concatenation passed to SQL execution.".to_string(),
+            push_unique(
+                &mut m.summary_lines,
+                "DB (Rust): Parameterized SQL crate detected — flag SQLi only on format!()/string concatenation passed to SQL execution.",
             );
         }
     }
@@ -66,8 +94,9 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("gorm.io/gorm") {
             m.has_typed_orm = true;
-            m.summary_lines.push(
-                "DB (Go): GORM detected — flag SQLi only on raw concatenated queries (Raw/Exec with fmt.Sprintf).".to_string(),
+            push_unique(
+                &mut m.summary_lines,
+                "DB (Go): GORM detected — flag SQLi only on raw concatenated queries (Raw/Exec with fmt.Sprintf).",
             );
         }
     }
@@ -76,14 +105,15 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("sqlalchemy") || lower.contains("django") {
             m.has_typed_orm = true;
-            m.summary_lines.push(
-                "DB (Python): Parameterized ORM detected — flag SQLi only on raw text()/f-string SQL queries.".to_string(),
+            push_unique(
+                &mut m.summary_lines,
+                "DB (Python): Parameterized ORM detected — flag SQLi only on raw text()/f-string SQL queries.",
             );
         }
     }
 
-    // Keep injected block compact (<= 4 lines).
-    m.summary_lines.truncate(4);
+    // Keep injected block compact (<= 5 lines).
+    m.summary_lines.truncate(5);
     m
 }
 
@@ -137,6 +167,32 @@ pub fn post_filter_findings(findings: &mut [Finding], manifest: &StackManifest) 
             f.severity = Severity::P3;
             f.description
                 .push_str(" [Auto-downgraded: MCP Markdown output is not rendered as browser HTML]");
+        }
+
+        // Frontend UI Role-Mismatch Filter: suppress false "missing backend auth/SQLi" on pure UI components.
+        if crate::core::orchestrator::classify_file_role(&f.file) == "FRONTEND_UI"
+            && f.severity < Severity::P3
+        {
+            let claims_backend_auth_or_sqli = [
+                "authentication",
+                "authorization",
+                "access control",
+                "role check",
+                "rbac",
+                "sql injection",
+                "sqli",
+            ]
+            .iter()
+            .any(|k| text.contains(k));
+            let has_real_sink = snippet_lower.contains("dangerouslysetinnerhtml")
+                || snippet_lower.contains("innerhtml")
+                || snippet_lower.contains("select ");
+            if claims_backend_auth_or_sqli && !has_real_sink {
+                f.severity = Severity::P3;
+                f.description.push_str(
+                    " [Auto-downgraded: Frontend UI component — verify auth/role in enclosing middleware/backend]",
+                );
+            }
         }
     }
 }
@@ -207,5 +263,32 @@ mod tests {
         assert_eq!(findings[0].severity, Severity::P3);
         assert!(findings[0].description.contains("Auto-downgraded"));
         assert_eq!(findings[1].severity, Severity::P1);
+    }
+
+    #[test]
+    fn detects_monorepo_frontend_stack_and_downgrades_missing_auth_fp_on_ui_component() {
+        let dir = tempdir().unwrap();
+        let web = dir.path().join("apps/web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("package.json"), r#"{"dependencies":{"next":"15.0.0","react":"19.0.0"}}"#).unwrap();
+
+        let manifest = detect_stack_manifest(dir.path());
+        assert!(format_stack_block(&manifest).contains("Frontend UI"));
+
+        let mut findings = vec![Finding {
+            id: "SEC-01".to_string(),
+            severity: Severity::P1,
+            source: FindingSource::Ai,
+            category: FindingCategory::Security,
+            file: "apps/web/src/components/room-crossword-editor.tsx".to_string(),
+            line: Some(1),
+            title: "Missing authentication check".to_string(),
+            description: "The component does not implement any authentication or authorization checks.".to_string(),
+            fix_suggestion: "Add role check".to_string(),
+            evidence: None,
+        }];
+        post_filter_findings(&mut findings, &manifest);
+        assert_eq!(findings[0].severity, Severity::P3);
+        assert!(findings[0].description.contains("Frontend UI component"));
     }
 }

@@ -42,9 +42,9 @@ impl MicroTaskKind {
 
     fn system_prompt(self) -> &'static str {
         match self {
-            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Static scanners already cover obvious hardcoded secrets/CVEs — focus on logic, auth, authorization, injection, PDPA, and business-flow flaws static tools miss. Avoid false positives. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences per description/fix_suggestion; empty array if no real issues).",
+            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Default to {\"findings\": []} unless a concrete, exploitable flaw is directly visible in these lines. NEVER speculate about missing auth/validation that may live in enclosing layouts, middleware, callers, or backend outside this chunk. On FRONTEND_UI files, check ONLY XSS sinks (dangerouslySetInnerHTML/innerHTML), leaked secrets, unsafe redirects, or broken client logic — do NOT report missing server-side auth. Static scanners cover secrets/CVEs. Every finding MUST quote an exact 1-line verbatim evidence.snippet from the code chunk. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
             Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design AT MOST 5 high-value edge, negative, auth, or concurrency test cases for the target code (concise steps, short expected_result). Return ONLY compact valid JSON matching the schema.",
-            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Identify AT MOST 5 highest-impact allocation, N+1 query, blocking I/O, or memory risks (1-2 concise sentences each; empty array if none). Return ONLY compact valid JSON matching the schema.",
+            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Default to {\"findings\": []} unless a concrete allocation, N+1 query, blocking I/O, or memory leak is directly visible in these lines. Every finding MUST quote an exact 1-line verbatim evidence.snippet. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
         }
     }
 
@@ -189,6 +189,46 @@ pub fn compute_token_stats(
 }
 
 /// Plans budget-safe micro-task chunks so no single prompt exceeds `context_budget_tokens`.
+pub fn classify_file_role(rel_path: &str) -> &'static str {
+    let lower = rel_path.replace('\\', "/").to_ascii_lowercase();
+    if lower.ends_with(".tsx")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".vue")
+        || lower.ends_with(".svelte")
+        || lower.contains("/components/")
+        || lower.contains("/pages/")
+        || lower.contains("/views/")
+        || lower.contains("/layouts/")
+    {
+        "FRONTEND_UI"
+    } else if lower.contains("/api/")
+        || lower.contains("/routes/")
+        || lower.contains("/controllers/")
+        || lower.contains("/handlers/")
+        || lower.contains("/middleware/")
+        || lower.contains(".controller.")
+        || lower.contains(".guard.")
+        || lower.contains(".middleware.")
+        || lower.contains("/server/")
+    {
+        "BACKEND_ENDPOINT"
+    } else {
+        "SHARED_LIB"
+    }
+}
+
+pub fn is_test_or_mock_path(rel_path: &str) -> bool {
+    let lower = rel_path.replace('\\', "/").to_ascii_lowercase();
+    lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("/__tests__/")
+        || lower.contains("/__mocks__/")
+        || lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.rs")
+}
+
 pub fn plan_micro_tasks(
     brief: &DistilledBrief,
     invariants: &[String],
@@ -212,7 +252,19 @@ pub fn plan_micro_tasks(
         .saturating_sub(fixed_overhead)
         .max(MIN_CODE_CHUNK_TOKENS);
 
-    let node_groups = pack_nodes_into_chunks(&graph.nodes, code_budget);
+    let all_indices: Vec<usize> = (0..graph.nodes.len()).collect();
+    let eligible_indices: Vec<usize> = if focus == ScanFocus::Security {
+        let non_test: Vec<usize> = all_indices
+            .iter()
+            .copied()
+            .filter(|&i| !is_test_or_mock_path(&graph.nodes[i].rel_path))
+            .collect();
+        if non_test.is_empty() { all_indices } else { non_test }
+    } else {
+        all_indices
+    };
+
+    let node_groups = pack_node_indices_into_chunks(&graph.nodes, &eligible_indices, code_budget);
     let tasks = focus_to_tasks(focus);
 
     let mut plan = Vec::with_capacity(node_groups.len() * tasks.len());
@@ -489,13 +541,17 @@ async fn complete_with_retry(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Provider call failed without error details")))
 }
 
-fn pack_nodes_into_chunks(nodes: &[GraphNode], code_budget: usize) -> Vec<Vec<usize>> {
+fn pack_node_indices_into_chunks(
+    nodes: &[GraphNode],
+    indices: &[usize],
+    code_budget: usize,
+) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     let mut current_tokens = 0usize;
 
-    for (idx, node) in nodes.iter().enumerate() {
-        let cost = node.estimated_tokens.max(1);
+    for &idx in indices {
+        let cost = nodes[idx].estimated_tokens.max(1);
         if !current.is_empty() && current_tokens + cost > code_budget {
             groups.push(current);
             current = Vec::new();
@@ -543,6 +599,11 @@ fn build_micro_task_prompt(
         prompt.push_str(static_block);
         prompt.push('\n');
     }
+    let overflow_block = crate::core::graph::format_enclosing_overflow_block(&graph.enclosing_overflow);
+    if !overflow_block.is_empty() {
+        prompt.push_str(&overflow_block);
+        prompt.push('\n');
+    }
 
     prompt.push_str("## Code Chunk\n");
     let max_chars = code_budget_tokens.saturating_mul(4);
@@ -551,6 +612,7 @@ fn build_micro_task_prompt(
     for &idx in node_indices {
         let node = &graph.nodes[idx];
         let kind = if node.is_skeleton { "skeleton" } else { "full" };
+        let role = classify_file_role(&node.rel_path);
         let remaining = max_chars.saturating_sub(used_chars);
         if remaining < 64 {
             break;
@@ -558,8 +620,8 @@ fn build_micro_task_prompt(
         let body: String = node.content.chars().take(remaining).collect();
         used_chars += body.chars().count();
         prompt.push_str(&format!(
-            "\n### File: {} (Hop {}, {})\n```\n{}\n```\n",
-            node.rel_path, node.hop, kind, body
+            "\n### File: {} (Hop {}, {}, ROLE: {})\n```\n{}\n```\n",
+            node.rel_path, node.hop, kind, role, body
         ));
     }
 

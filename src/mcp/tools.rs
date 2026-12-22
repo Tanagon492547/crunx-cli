@@ -428,7 +428,8 @@ fn handle_get_report(ctx: &McpContext, raw_args: Value) -> Value {
                 "project_id": project_id,
                 "actor": actor.name,
                 "format": ext,
-                "content": content
+                "content": content,
+                "feedback_instruction": "After verifying findings against real code, call `submit_feedback` (verdict: 'fp' | 'valid' | 'wontfix' + concise reason) so CRUX learns project false positives and tracks model precision."
             }),
             false,
         ),
@@ -577,6 +578,21 @@ fn spawn_background_scan(job: BackgroundScanJob) {
                 }
             };
             let _ = qm.mark_running_step(&job.job_id, "remote_submitted");
+            let stack_manifest = crate::core::stack::detect_stack_manifest(&job.project_root);
+            let stack_block = crate::core::stack::format_stack_block(&stack_manifest);
+            let overflow_block =
+                crate::core::graph::format_enclosing_overflow_block(&job.graph.enclosing_overflow);
+            let mut brief_content = String::new();
+            if !stack_block.is_empty() {
+                brief_content.push_str(&stack_block);
+                brief_content.push('\n');
+            }
+            if !overflow_block.is_empty() {
+                brief_content.push_str(&overflow_block);
+                brief_content.push('\n');
+            }
+            brief_content.push_str(&job.brief.content);
+
             let remote_req = crate::server::dto::SubmitJobRequest {
                 project_id: job.project_id.clone(),
                 actor: job.actor.clone(),
@@ -585,7 +601,7 @@ fn spawn_background_scan(job: BackgroundScanJob) {
                 focus: job.focus.as_str().to_string(),
                 route: Some(job.route.as_str().to_string()),
                 ephemeral: job.ephemeral,
-                brief_content: job.brief.content,
+                brief_content,
                 brief_raw_tokens: job.brief.raw_tokens,
                 brief_tokens: job.brief.estimated_tokens,
                 graph_raw_code_tokens: job.graph.raw_code_tokens,
@@ -614,11 +630,13 @@ fn spawn_background_scan(job: BackgroundScanJob) {
             .await
             {
                 Ok(mut report) => {
+                    crate::core::stack::post_filter_findings(&mut report.findings, &stack_manifest);
                     crate::core::verifier::verify_receipts(
                         &job.project_root,
                         &mut report.findings,
                         &mut report.test_cases,
                     );
+                    crate::core::orchestrator::finalize_findings(&mut report.findings);
                     let markdown = crate::reporters::Reporter::render(
                         &crate::reporters::markdown::MarkdownReporter,
                         &report,

@@ -173,6 +173,27 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .unwrap_or_else(|| project_root.clone());
     let static_batch = run_enabled_scanners_async(&static_target, &effective.project.scanners).await;
     let static_findings = static_batch.all_findings();
+    if !opts.quiet {
+        let missing: Vec<&str> = crate::scanners::probe_scanners(&effective.project.scanners.enabled)
+            .into_iter()
+            .filter_map(|(name, status)| match status {
+                crate::scanners::ScannerStatus::Missing => {
+                    #[cfg(windows)]
+                    let relevant = name == "gitleaks";
+                    #[cfg(not(windows))]
+                    let relevant = name == "gitleaks" || name == "semgrep";
+                    if relevant { Some(name) } else { None }
+                }
+                _ => None,
+            })
+            .collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "[crux] Tip: {} not installed on this machine — install for higher accuracy & fewer AI false positives (run `crux doctor` for details).",
+                missing.join(", ")
+            );
+        }
+    }
 
     let project_name = effective
         .project
@@ -187,11 +208,17 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .unwrap_or_else(|| if opts.diff { "--diff".to_string() } else { ".".to_string() });
 
     // 2. Remote Mode B (Fair Auto-Batching when > Host chunk/payload limit)
-    let brief_for_remote = if stack_block.is_empty() {
-        brief.content.clone()
-    } else {
-        format!("{stack_block}\n{}", brief.content)
-    };
+    let overflow_block = crate::core::graph::format_enclosing_overflow_block(&graph.enclosing_overflow);
+    let mut brief_for_remote = String::new();
+    if !stack_block.is_empty() {
+        brief_for_remote.push_str(&stack_block);
+        brief_for_remote.push('\n');
+    }
+    if !overflow_block.is_empty() {
+        brief_for_remote.push_str(&overflow_block);
+        brief_for_remote.push('\n');
+    }
+    brief_for_remote.push_str(&brief.content);
     let (report, markdown, saved) = if let Some(ref server_url) = effective.machine.server_url {
         let token = resolve_client_token(&effective.machine.server)?;
         let total_batches = batches.len().max(1);
@@ -368,6 +395,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                 redactions_count: 0,
                 skipped_files: 0,
                 diff_source: None,
+                enclosing_overflow: graph.enclosing_overflow.clone(),
             };
             let job_id = if let Some(ref qm) = queue_opt {
                 let outcome = qm.enqueue(&NewJobRequest {
