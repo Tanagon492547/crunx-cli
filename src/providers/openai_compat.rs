@@ -5,6 +5,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::config::machine::ProviderConfig;
+use crate::providers::ollama::{
+    derive_ollama_root, is_likely_ollama_url, DEFAULT_OLLAMA_NUM_CTX,
+};
 use crate::providers::{resolve_api_key, BoxFuture, LlmProvider, LlmRequest, LlmResponse};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
@@ -14,6 +17,7 @@ pub struct OpenAiCompatProvider {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    num_ctx: Option<usize>,
     client: Client,
 }
 
@@ -56,6 +60,36 @@ struct ChatUsage {
     completion_tokens: Option<usize>,
 }
 
+#[derive(Serialize)]
+struct OllamaChatRequest<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage<'a>>,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'a serde_json::Value>,
+    options: OllamaOptions,
+}
+
+#[derive(Serialize)]
+struct OllamaOptions {
+    num_ctx: usize,
+    num_predict: usize,
+    temperature: f32,
+}
+
+#[derive(Deserialize)]
+struct OllamaChatResponse {
+    model: Option<String>,
+    message: Option<OllamaReply>,
+    prompt_eval_count: Option<usize>,
+    eval_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct OllamaReply {
+    content: Option<String>,
+}
+
 impl OpenAiCompatProvider {
     pub fn from_config(name: &str, cfg: &ProviderConfig) -> Result<Self> {
         let base_url = cfg
@@ -74,11 +108,110 @@ impl OpenAiCompatProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: cfg.model.clone(),
             api_key,
+            num_ctx: cfg.num_ctx,
             client,
         })
     }
 
     async fn send_request(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        let use_ollama_chat =
+            self.api_key.is_none() && (self.num_ctx.is_some() || is_likely_ollama_url(&self.base_url));
+        if use_ollama_chat {
+            match self.send_ollama_chat(req).await {
+                Ok(resp) => return Ok(resp),
+                Err(err)
+                    if err.to_string().contains("HTTP 404")
+                        || err.to_string().contains("HTTP 405") =>
+                {
+                    // Non-Ollama OpenAI-compatible server listening on port 11434 -> fall back seamlessly.
+                    return self.send_openai_chat(req).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.send_openai_chat(req).await
+    }
+
+    async fn send_ollama_chat(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        match self.send_ollama_chat_with_format(req, req.json_schema.as_ref()).await {
+            Ok(resp) => Ok(resp),
+            Err(err)
+                if req.json_schema.is_some()
+                    && (err.to_string().contains("HTTP 400")
+                        || err.to_string().contains("HTTP 422")) =>
+            {
+                self.send_ollama_chat_with_format(req, None).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_ollama_chat_with_format(
+        &self,
+        req: &LlmRequest,
+        format: Option<&serde_json::Value>,
+    ) -> Result<LlmResponse> {
+        let url = format!("{}/api/chat", derive_ollama_root(&self.base_url));
+        let effective_num_ctx = self.num_ctx.unwrap_or(DEFAULT_OLLAMA_NUM_CTX).max(2048);
+        let payload = OllamaChatRequest {
+            model: &self.model,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: &req.system_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: &req.user_prompt,
+                },
+            ],
+            stream: false,
+            format,
+            options: OllamaOptions {
+                num_ctx: effective_num_ctx,
+                num_predict: req.max_output_tokens,
+                temperature: req.temperature,
+            },
+        };
+
+        let resp = self
+            .client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to connect to Ollama provider '{}' at {} (is Ollama running?)",
+                    self.name, self.base_url
+                )
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!(
+                "Provider '{}' returned HTTP {}: {}",
+                self.name,
+                status,
+                body.chars().take(240).collect::<String>()
+            );
+        }
+
+        let parsed: OllamaChatResponse = resp
+            .json()
+            .await
+            .context("Failed to parse Ollama /api/chat JSON response")?;
+        let content = parsed.message.and_then(|m| m.content).unwrap_or_default();
+        Ok(LlmResponse {
+            content,
+            prompt_tokens: parsed.prompt_eval_count,
+            completion_tokens: parsed.eval_count,
+            model: parsed.model.unwrap_or_else(|| self.model.clone()),
+        })
+    }
+
+    async fn send_openai_chat(&self, req: &LlmRequest) -> Result<LlmResponse> {
         let structured_format = req.json_schema.as_ref().map(|schema| {
             serde_json::json!({
                 "type": "json_schema",
@@ -216,6 +349,7 @@ mod tests {
             api_key_env: None,
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
 
@@ -235,5 +369,114 @@ mod tests {
         assert_eq!(resp.prompt_tokens, Some(120));
         assert_eq!(resp.completion_tokens, Some(24));
         assert!(resp.content.contains("findings"));
+    }
+
+    #[tokio::test]
+    async fn uses_ollama_native_chat_with_num_ctx_and_structured_format() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+
+            let body = r#"{"model":"qwen3:4b","message":{"content":"{\"findings\":[],\"test_cases\":[]}"},"prompt_eval_count":99,"eval_count":17}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            raw
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen3:4b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: Some(8192),
+            api_key: None,
+        };
+
+        let provider = OpenAiCompatProvider::from_config("local_main", &cfg).unwrap();
+        let req = LlmRequest {
+            system_prompt: "You are CRUX.".to_string(),
+            user_prompt: "Scan code.".to_string(),
+            max_output_tokens: 256,
+            temperature: 0.1,
+            json_schema: Some(serde_json::json!({ "type": "object" })),
+        };
+
+        let resp = provider.complete(&req).await.unwrap();
+        let captured = server.await.unwrap();
+
+        assert!(captured.starts_with("POST /api/chat "));
+        assert!(captured.contains("\"stream\":false"));
+        assert!(captured.contains("\"num_ctx\":8192"));
+        assert!(captured.contains("\"format\":"));
+        assert!(!captured.contains("\"think\":"));
+        assert_eq!(resp.model, "qwen3:4b");
+        assert_eq!(resp.prompt_tokens, Some(99));
+        assert_eq!(resp.completion_tokens, Some(17));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_openai_compat_when_ollama_chat_returns_404() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. POST /api/chat -> 404 Not Found
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n1 = s1.read(&mut buf).await.unwrap_or(0);
+            let req1 = String::from_utf8_lossy(&buf[..n1]).to_string();
+            let r1 = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+            s1.write_all(r1.as_bytes()).await.unwrap();
+
+            // 2. POST /v1/chat/completions -> 200 OK
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap_or(0);
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_string();
+            let body = r#"{"model":"compat:7b","choices":[{"message":{"content":"{\"findings\":[],\"test_cases\":[]}"}}],"usage":{"prompt_tokens":40,"completion_tokens":8}}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            (req1, req2)
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "compat:7b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: Some(8192),
+            api_key: None,
+        };
+
+        let provider = OpenAiCompatProvider::from_config("local_main", &cfg).unwrap();
+        let req = LlmRequest {
+            system_prompt: "You are CRUX.".to_string(),
+            user_prompt: "Scan code.".to_string(),
+            max_output_tokens: 256,
+            temperature: 0.1,
+            json_schema: None,
+        };
+
+        let resp = provider.complete(&req).await.unwrap();
+        let (req1, req2) = server.await.unwrap();
+        assert!(req1.starts_with("POST /api/chat "));
+        assert!(req2.starts_with("POST /v1/chat/completions "));
+        assert_eq!(resp.model, "compat:7b");
     }
 }

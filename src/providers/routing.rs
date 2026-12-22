@@ -89,6 +89,7 @@ mod tests {
                 api_key_env: Some("TEST_ANTHROPIC_ROUTE_KEY".to_string()),
                 timeout_sec: None,
                 unload_after_scan: false,
+                num_ctx: None,
                 api_key: None,
             },
         );
@@ -101,6 +102,7 @@ mod tests {
                 api_key_env: Some("TEST_GEMINI_ROUTE_KEY".to_string()),
                 timeout_sec: None,
                 unload_after_scan: false,
+                num_ctx: None,
                 api_key: None,
             },
         );
@@ -146,6 +148,7 @@ mod tests {
             api_key_env: None,
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
         let openrouter = ProviderConfig {
@@ -155,6 +158,7 @@ mod tests {
             api_key_env: Some("OPENROUTER_API_KEY".to_string()),
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
         let anthropic = ProviderConfig {
@@ -164,6 +168,7 @@ mod tests {
             api_key_env: None,
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
         let gemini = ProviderConfig {
@@ -173,6 +178,7 @@ mod tests {
             api_key_env: None,
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
 

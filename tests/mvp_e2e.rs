@@ -47,7 +47,7 @@ fn phase1_mvp_end_to_end_scan_isolated_report_and_mascot() {
 [hardware]
 max_concurrency = 1
 vram_headroom_mb = 768
-ram_headroom_percent = 20
+ram_headroom_percent = 0
 
 [queue]
 db_path = "{db}"

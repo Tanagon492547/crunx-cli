@@ -3,6 +3,14 @@ use std::time::Duration;
 use reqwest::Client;
 use serde_json::json;
 
+pub const DEFAULT_OLLAMA_NUM_CTX: usize = 8192;
+
+/// Heuristic for URLs pointing at a local/remote Ollama instance (without extra network probes).
+pub fn is_likely_ollama_url(base_url: &str) -> bool {
+    let lower = base_url.to_ascii_lowercase();
+    lower.contains(":11434") || lower.contains("ollama")
+}
+
 /// Strips trailing `/` and an optional `/v1` suffix so `/api/tags` and `/api/generate` resolve correctly.
 pub fn derive_ollama_root(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
@@ -133,6 +141,11 @@ mod tests {
         assert!(model_matches_installed("QWEN3:4B", &installed));
         assert!(model_matches_installed("llama3.2", &installed));
         assert!(!model_matches_installed("qwen2.5-coder:7b", &installed));
+
+        assert!(is_likely_ollama_url("http://127.0.0.1:11434/v1"));
+        assert!(is_likely_ollama_url("http://ollama.local:8080/v1"));
+        assert!(!is_likely_ollama_url("https://openrouter.ai/api/v1"));
+        assert!(!is_likely_ollama_url("http://127.0.0.1:1234/v1"));
     }
 
     #[tokio::test]

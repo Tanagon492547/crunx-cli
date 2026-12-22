@@ -119,6 +119,10 @@ pub struct ProviderConfig {
     /// Optional: unload local Ollama model (`keep_alive: 0`) after each scan job finishes to free VRAM immediately.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unload_after_scan: bool,
+    /// Optional Ollama context window cap (`options.num_ctx`, default 8192 on Ollama).
+    /// Setting this explicitly also enables Ollama native `/api/chat` on custom ports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<usize>,
     /// Captured solely to reject raw secrets in config files (Rule #3).
     #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
@@ -191,6 +195,7 @@ impl Default for MachineConfig {
                 api_key_env: None,
                 timeout_sec: None,
                 unload_after_scan: false,
+                num_ctx: None,
                 api_key: None,
             },
         );

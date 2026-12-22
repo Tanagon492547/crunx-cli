@@ -62,6 +62,7 @@ async fn spawn_test_server(
             api_key_env: None,
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         },
     );
@@ -260,6 +261,7 @@ async fn session_login_expiry_and_logout_lifecycle() {
             api_key_env: None,
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         },
     );

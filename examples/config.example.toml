@@ -39,6 +39,8 @@ base_url = "http://127.0.0.1:11434/v1"
 model = "qwen2.5-coder:7b"
 # Optional: unload local Ollama model (`keep_alive: 0`) right after each scan job to free VRAM immediately.
 # unload_after_scan = true
+# CRUX auto-caps Ollama `options.num_ctx = 8192` via `/api/chat` (prevents 262K KV-cache bloat on 4GB VRAM).
+# num_ctx = 8192
 
 [providers.claude_deep]
 type = "anthropic"

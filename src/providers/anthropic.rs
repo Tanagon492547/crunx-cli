@@ -193,6 +193,7 @@ mod tests {
             api_key_env: Some(ENV_NAME.to_string()),
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
 
@@ -231,6 +232,7 @@ mod tests {
             api_key_env: None,
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
         assert!(AnthropicProvider::from_config("claude_none", &no_env_cfg).is_err());
@@ -242,6 +244,7 @@ mod tests {
             api_key_env: Some(UNSET_ENV.to_string()),
             timeout_sec: None,
             unload_after_scan: false,
+            num_ctx: None,
             api_key: None,
         };
         assert!(AnthropicProvider::from_config("claude_unset", &unset_cfg).is_err());

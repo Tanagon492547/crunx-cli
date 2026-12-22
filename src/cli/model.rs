@@ -295,6 +295,7 @@ mod tests {
                 api_key_env: None,
                 timeout_sec: Some(300),
                 unload_after_scan: true,
+                num_ctx: None,
                 api_key: None,
             },
         );

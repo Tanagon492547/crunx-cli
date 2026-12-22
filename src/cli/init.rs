@@ -100,7 +100,7 @@ pub async fn execute(
         }
         if profile.vram_total_mb.is_some_and(|v| v <= 6_144) {
             println!(
-                "  {} For 4-6GB VRAM, consider `ollama pull qwen3:4b` (fits GPU 100%) and `OLLAMA_CONTEXT_LENGTH=8192`.",
+                "  {} For 4-6GB VRAM, consider `ollama pull qwen3:4b` (fits GPU 100%; CRUX auto-caps Ollama num_ctx=8192).",
                 "Tip       :".cyan().bold()
             );
         }

@@ -185,12 +185,20 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
     // 3b. Smart Routing validation
     checks.push(check_routing(&effective.machine));
 
-    // 3c. Host Ollama Context Length Tip (non-blocking)
-    if remote_url.is_none() && std::env::var("OLLAMA_CONTEXT_LENGTH").ok().is_none_or(|v| v.trim().is_empty()) {
+    // 3c. Host Ollama Context Window Info
+    if remote_url.is_none() {
+        let num_ctx = effective
+            .machine
+            .providers
+            .get(&effective.machine.routing.scan)
+            .and_then(|p| p.num_ctx)
+            .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
         checks.push(CheckItem {
             category: "Ollama Context",
             level: Level::Pass,
-            detail: "Tip: set OLLAMA_CONTEXT_LENGTH=8192 on Host to cut RAM/VRAM overhead (CRUX caps context at 6144)".to_string(),
+            detail: format!(
+                "Auto-capped via Ollama /api/chat (num_ctx = {num_ctx}; no OLLAMA_CONTEXT_LENGTH env needed)"
+            ),
         });
     }
 

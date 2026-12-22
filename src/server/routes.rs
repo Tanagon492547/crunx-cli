@@ -589,17 +589,21 @@ pub async fn cancel_job(
             {
                 if resolved.config.provider_type
                     == crate::config::machine::ProviderType::OpenaiCompatible
-                    && resolved.config.unload_after_scan
                 {
                     let base_url = resolved
                         .config
                         .base_url
                         .clone()
                         .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
-                    let model = resolved.config.model.clone();
-                    tokio::spawn(async move {
-                        let _ = crate::providers::ollama::unload_ollama_model(&base_url, &model).await;
-                    });
+                    if resolved.config.unload_after_scan
+                        || resolved.config.num_ctx.is_some()
+                        || crate::providers::ollama::is_likely_ollama_url(&base_url)
+                    {
+                        let model = resolved.config.model.clone();
+                        tokio::spawn(async move {
+                            let _ = crate::providers::ollama::unload_ollama_model(&base_url, &model).await;
+                        });
+                    }
                 }
             }
             (
