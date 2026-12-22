@@ -13,6 +13,7 @@
 > - **เครื่องเดียว (Standalone):** `crux init` → `crux scan --diff`
 > - **เครื่องแม่ (Host Server):** `crux init` *(สุ่มรหัสให้เอง)* → `crux serve --host 0.0.0.0 --ephemeral`
 > - **เครื่องลูก (Client PC):** `crux login http://<HOST_IP>:4815` → `crux scan --diff`
+> - **ดู/สลับโมเดล:** `crux model list` → `crux model set <MODEL>`
 > - **อัปเกรดการ์ดจอ/RAM?:** `crux init --rescan-hardware`
 > - **งงหรือติดขั้นตอน?** พิมพ์ **`crux help`** หรือ **`crux doctor`** ได้ตลอดเวลา
 
