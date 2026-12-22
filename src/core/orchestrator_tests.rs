@@ -97,6 +97,7 @@ fn sample_graph(node_tokens: &[usize]) -> DependencyGraph {
         total_code_tokens: total,
         redactions_count: 0,
         skipped_files: 0,
+        diff_source: None,
     }
 }
 
@@ -254,6 +255,8 @@ async fn resumes_from_sqlite_checkpoint_and_combines_static_plus_ai() {
             focus: ScanFocus::All,
             context_budget_tokens: 4096,
             max_output_tokens: 512,
+            stack_manifest_block: "",
+            learned_rules_block: "",
             on_progress: None,
         },
         &provider,
@@ -334,6 +337,8 @@ async fn retries_failed_chunk_and_returns_partial_report_when_later_chunk_fails(
             focus: ScanFocus::All,
             context_budget_tokens: 4096,
             max_output_tokens: 512,
+            stack_manifest_block: "",
+            learned_rules_block: "",
             on_progress: None,
         },
         &provider,
@@ -343,7 +348,36 @@ async fn retries_failed_chunk_and_returns_partial_report_when_later_chunk_fails(
     .expect("should return partial report when chunk 2 fails after chunk 1 succeeded");
 
     assert_eq!(provider.calls.load(Ordering::SeqCst), 3); // 1 success + 2 attempts
-    assert!(out.findings.iter().any(|f| f.id == "SEC-OK"));
+    assert!(out.findings.iter().any(|f| f.id == "SEC-001" && f.title == "Real finding"));
     assert!(out.findings.iter().any(|f| f.id == "CRUX-SKIP" && f.description.contains("provider_timeout")));
     assert_eq!(qm.load_checkpoints(&job_id).unwrap().len(), 2);
+}
+
+#[test]
+fn assigns_unique_finding_ids_and_groups_multi_file_patterns() {
+    let make = |file: &str, title: &str| Finding {
+        id: "SEC-01".into(),
+        severity: Severity::P2,
+        source: FindingSource::Ai,
+        category: FindingCategory::Security,
+        file: file.into(),
+        line: Some(1),
+        title: title.into(),
+        description: "desc".into(),
+        fix_suggestion: "fix".into(),
+        evidence: None,
+    };
+
+    let mut findings = vec![
+        make("src/a.ts", "Missing rate limit"),
+        make("src/b.ts", "Missing rate limit"),
+        make("src/c.ts", "Missing rate limit"),
+        make("src/d.ts", "Weak token entropy"),
+    ];
+
+    crate::core::orchestrator::finalize_findings(&mut findings);
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0].id, "SEC-001");
+    assert_eq!(findings[1].id, "SEC-002");
+    assert!(findings.iter().any(|f| f.file.contains("(+2 files)")));
 }

@@ -1,5 +1,7 @@
 pub mod auth;
+pub mod batch;
 pub mod doctor;
+pub mod feedback;
 pub mod hints;
 pub mod init;
 pub mod queue;
@@ -84,6 +86,13 @@ pub enum ReportFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FailOnSeverity {
+    P0,
+    P1,
+    P2,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Scan local hardware (RAM/VRAM), initialize config & auto-generate Host passphrase
@@ -126,6 +135,10 @@ pub enum Commands {
         #[arg(long)]
         diff: bool,
 
+        /// Base git ref for `--diff` (defaults to auto-detecting main/master/develop)
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+
         /// Estimate files, dependency hops, and token budget without calling an LLM (0 Token)
         #[arg(long)]
         dry_run: bool,
@@ -149,6 +162,10 @@ pub enum Commands {
         /// Do not persist scan reports on disk after returning output
         #[arg(long)]
         ephemeral: bool,
+
+        /// Exit non-zero if any finding is at or above this severity (for CI / git hooks)
+        #[arg(long, value_enum)]
+        fail_on: Option<FailOnSeverity>,
     },
 
     /// Check progress of a specific job or the current project's active job
@@ -168,6 +185,40 @@ pub enum Commands {
     Cancel {
         /// Job ID to cancel
         job_id: String,
+
+        /// Host Admin override: cancel any job across all projects (local Host only)
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Record feedback on a finding (teaches CRUX to avoid repeated false positives)
+    Feedback {
+        /// Finding ID (e.g. SEC-001)
+        finding_id: String,
+
+        /// Verdict: fp (false positive), valid, or wontfix
+        #[arg(long)]
+        verdict: String,
+
+        /// Concise explanation of why the finding is FP / valid / wontfix
+        #[arg(long)]
+        reason: String,
+
+        /// Memory scope: project (default) or global
+        #[arg(long, default_value = "project")]
+        scope: String,
+
+        /// Optional job ID associated with the finding
+        #[arg(long)]
+        job: Option<String>,
+
+        /// Optional short pattern key for deduplication (e.g. prisma-sqli)
+        #[arg(long)]
+        pattern: Option<String>,
+
+        /// Optional model name for precision tracking
+        #[arg(long)]
+        model: Option<String>,
     },
 
     /// Read the latest or a specific isolated scan report
@@ -229,7 +280,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             force,
             rotate_token,
             rescan_hardware,
-        } => init::execute(force, rotate_token, rescan_hardware, cli.quiet)?,
+        } => init::execute(force, rotate_token, rescan_hardware, cli.quiet).await?,
         Commands::Login {
             server_url,
             passphrase,
@@ -243,33 +294,64 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Scan {
             target,
             diff,
+            base,
             dry_run,
             focus,
             route,
             deep,
             format,
             ephemeral,
+            fail_on,
         } => {
             let resolved_route = if deep { RoutingRole::DeepAudit } else { route };
             scan::execute(scan::ScanOptions {
                 target,
                 diff,
+                diff_base: base,
                 dry_run,
                 focus,
                 route: resolved_route,
                 format,
                 ephemeral,
+                fail_on,
                 quiet: cli.quiet,
                 actor: cli.actor,
                 root: cli.root,
             })
             .await?;
         }
-        Commands::Status { job_id } => queue::execute_status(job_id, cli.root)?,
+        Commands::Status { job_id } => {
+            queue::execute_status(job_id, cli.actor, cli.root).await?;
+        }
         Commands::Queue { all } => {
             queue::execute_queue(all, cli.quiet, cli.actor, cli.root).await?;
         }
-        Commands::Cancel { job_id } => queue::execute_cancel(job_id, cli.root)?,
+        Commands::Cancel { job_id, all } => {
+            queue::execute_cancel(job_id, all, cli.actor, cli.root).await?;
+        }
+        Commands::Feedback {
+            finding_id,
+            verdict,
+            reason,
+            scope,
+            job,
+            pattern,
+            model,
+        } => {
+            feedback::execute(feedback::FeedbackOptions {
+                finding_id,
+                verdict,
+                reason,
+                scope,
+                job_id: job,
+                pattern_key: pattern,
+                model,
+                quiet: cli.quiet,
+                actor: cli.actor,
+                root: cli.root,
+            })
+            .await?;
+        }
         Commands::Report {
             target,
             all,
@@ -286,15 +368,18 @@ pub async fn run(cli: Cli) -> Result<()> {
             leaderboard,
             days,
             all,
-        } => stats::execute(stats::StatsOptions {
-            me,
-            leaderboard,
-            days,
-            all,
-            quiet: cli.quiet,
-            actor: cli.actor,
-            root: cli.root,
-        })?,
+        } => {
+            stats::execute(stats::StatsOptions {
+                me,
+                leaderboard,
+                days,
+                all,
+                quiet: cli.quiet,
+                actor: cli.actor,
+                root: cli.root,
+            })
+            .await?;
+        }
         Commands::Serve {
             host,
             port,

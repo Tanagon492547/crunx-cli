@@ -8,7 +8,7 @@ use crate::cli::ScanFocus;
 use crate::config::{load_effective_for_root, EffectiveConfig};
 use crate::core::distiller::{distill_state_files, DistilledBrief};
 use crate::core::drift::check_state_drift;
-use crate::core::graph::{build_dependency_graph, DependencyGraph};
+use crate::core::graph::DependencyGraph;
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
 use crate::core::orchestrator::plan_micro_tasks;
 use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
@@ -48,6 +48,8 @@ struct StartScanArgs {
     #[serde(default)]
     diff: bool,
     #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
     focus: Option<String>,
     #[serde(default)]
     route: Option<String>,
@@ -78,6 +80,7 @@ pub async fn dispatch_tool(ctx: &McpContext, name: &str, args: Value) -> Value {
         "start_scan" => handle_start_scan(ctx, args).await,
         "get_scan_status" => handle_get_scan_status(ctx, args),
         "get_report" => handle_get_report(ctx, args),
+        "submit_feedback" => handle_submit_feedback(ctx, args).await,
         other => wrap_tool_json(
             json!({
                 "status": "ERROR",
@@ -176,10 +179,11 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
     );
 
     let target_path = args.target.as_deref().map(PathBuf::from);
-    let graph = match build_dependency_graph(
+    let graph = match crate::core::graph::build_dependency_graph_with_base(
         &project_root,
         target_path.as_deref(),
         args.diff,
+        args.base.as_deref(),
         &effective.project,
     ) {
         Ok(g) => g,
@@ -416,6 +420,90 @@ fn handle_get_report(ctx: &McpContext, raw_args: Value) -> Value {
             false,
         ),
         Err(e) => wrap_tool_json(json!({ "status": "NOT_FOUND", "reason": e.to_string() }), true),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmitFeedbackArgs {
+    finding_id: String,
+    verdict: String,
+    reason: String,
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    pattern_key: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn handle_submit_feedback(ctx: &McpContext, raw_args: Value) -> Value {
+    let args: SubmitFeedbackArgs = match serde_json::from_value(raw_args) {
+        Ok(a) => a,
+        Err(e) => {
+            return wrap_tool_json(
+                json!({ "status": "ERROR", "reason": format!("Invalid arguments: {e}") }),
+                true,
+            )
+        }
+    };
+    let Ok((project_root, effective)) = load_effective_for_root(ctx.root.clone()) else {
+        return wrap_tool_json(json!({ "status": "ERROR", "reason": "Failed to load config" }), true);
+    };
+    let project_id = compute_project_id(&project_root);
+    let actor = resolve_actor(ctx.actor.as_deref(), &project_root, &effective.project);
+    let scope = args.scope.unwrap_or_else(|| "project".to_string());
+    let pattern_key = args
+        .pattern_key
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| args.finding_id.clone());
+
+    if let Some(ref server_url) = effective.machine.server_url {
+        let Ok(token) = crate::config::machine::resolve_client_token(&effective.machine.server) else {
+            return wrap_tool_json(
+                json!({ "status": "ERROR", "reason": "Not logged in to remote CRUX Host." }),
+                true,
+            );
+        };
+        let res = crate::cli::remote::submit_remote_feedback(
+            server_url,
+            &token,
+            &crate::server::dto::FeedbackRequest {
+                project_id,
+                job_id: args.job_id,
+                finding_id: args.finding_id.clone(),
+                model: args.model,
+                actor: actor.name,
+                verdict: args.verdict.clone(),
+                pattern_key,
+                reason: args.reason,
+                scope,
+            },
+        )
+        .await;
+        return match res {
+            Ok(r) => wrap_tool_json(json!({ "status": "RECORDED", "id": r.id, "finding_id": args.finding_id }), false),
+            Err(e) => wrap_tool_json(json!({ "status": "ERROR", "reason": e.to_string() }), true),
+        };
+    }
+
+    let Ok(qm) = QueueManager::open(&effective.db_path, effective.machine.queue.clone()) else {
+        return wrap_tool_json(json!({ "status": "ERROR", "reason": "Failed to open queue DB" }), true);
+    };
+    match qm.record_feedback(&crate::queue::feedback::FeedbackInput {
+        project_id,
+        job_id: args.job_id,
+        finding_id: args.finding_id.clone(),
+        model: args.model,
+        actor: actor.name,
+        verdict: args.verdict,
+        pattern_key,
+        reason: args.reason,
+        scope,
+    }) {
+        Ok(id) => wrap_tool_json(json!({ "status": "RECORDED", "id": id, "finding_id": args.finding_id }), false),
+        Err(e) => wrap_tool_json(json!({ "status": "ERROR", "reason": e.to_string() }), true),
     }
 }
 

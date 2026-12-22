@@ -167,6 +167,15 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
     // 3b. Smart Routing validation
     checks.push(check_routing(&effective.machine));
 
+    // 3c. Host Ollama Context Length Tip (non-blocking)
+    if remote_url.is_none() && std::env::var("OLLAMA_CONTEXT_LENGTH").ok().is_none_or(|v| v.trim().is_empty()) {
+        checks.push(CheckItem {
+            category: "Ollama Context",
+            level: Level::Pass,
+            detail: "Tip: set OLLAMA_CONTEXT_LENGTH=8192 on Host to cut RAM/VRAM overhead (CRUX caps context at 6144)".to_string(),
+        });
+    }
+
     // 4. Zero-Leak Reporting & Writability (UE-06)
     match ensure_safe_reports_dir(&effective.reports_dir, &project_root) {
         Ok(()) => {

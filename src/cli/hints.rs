@@ -25,6 +25,8 @@ pub fn recovery_hint(msg: &str) -> &'static str {
         "No uncommitted code changes found for `--diff` (or unsupported extensions). Run `crux scan --dry-run` to inspect files, or `crux scan src --focus security`."
     } else if lower.contains("target path not found") || lower.contains("os error 3") {
         "Check that the target file exists in your current project directory, or run `crux scan --diff`. See `crux help`."
+    } else if lower.contains("410") || lower.contains("already retrieved") {
+        "Report was already retrieved in ephemeral mode. Run `crux report latest` locally, or avoid duplicate concurrent scans."
     } else if lower.contains("ue-06") {
         "Reports must stay outside the Git repo (default ~/.crux/reports). Run `crux doctor` or `crux help`."
     } else {

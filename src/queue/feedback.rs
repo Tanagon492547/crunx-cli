@@ -1,0 +1,251 @@
+use anyhow::{bail, Result};
+use chrono::Utc;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+use crate::core::estimate_tokens;
+use crate::queue::QueueManager;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackInput {
+    pub project_id: String,
+    pub job_id: Option<String>,
+    pub finding_id: String,
+    pub model: Option<String>,
+    pub actor: String,
+    /// `'fp'` | `'valid'` | `'wontfix'`
+    pub verdict: String,
+    pub pattern_key: String,
+    pub reason: String,
+    /// `'project'` | `'global'`
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelPrecisionRow {
+    pub model: String,
+    pub valid_count: usize,
+    pub fp_count: usize,
+    pub wontfix_count: usize,
+    pub precision_pct: f64,
+}
+
+pub fn format_learned_rules_block(rules: &[String]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Learned False-Positive Memory (Team Feedback)\n");
+    for rule in rules {
+        out.push_str(rule);
+        out.push('\n');
+    }
+    out
+}
+
+impl QueueManager {
+    pub fn record_feedback(&self, input: &FeedbackInput) -> Result<i64> {
+        let verdict = input.verdict.trim().to_ascii_lowercase();
+        if !matches!(verdict.as_str(), "fp" | "valid" | "wontfix") {
+            bail!(
+                "Invalid verdict '{}': expected 'fp', 'valid', or 'wontfix'.",
+                input.verdict
+            );
+        }
+        let scope = input.scope.trim().to_ascii_lowercase();
+        if !matches!(scope.as_str(), "project" | "global") {
+            bail!("Invalid scope '{}': expected 'project' or 'global'.", input.scope);
+        }
+        let finding_id = input.finding_id.trim();
+        let reason = input.reason.trim();
+        if finding_id.is_empty() || reason.is_empty() {
+            bail!("Both `finding_id` and `reason` are required.");
+        }
+        let pattern_key = if input.pattern_key.trim().is_empty() {
+            finding_id.to_string()
+        } else {
+            input.pattern_key.trim().to_string()
+        };
+        let now_ms = Utc::now().timestamp_millis();
+
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO feedback (
+                project_id, job_id, finding_id, model, actor,
+                verdict, pattern_key, reason, scope, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                input.project_id,
+                input.job_id,
+                finding_id,
+                input.model,
+                input.actor,
+                verdict,
+                pattern_key,
+                reason,
+                scope,
+                now_ms
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Loads up to `max_rules` recent FP memory entries within `max_tokens` for prompt injection.
+    pub fn load_learned_rules(
+        &self,
+        project_id: &str,
+        max_rules: usize,
+        max_tokens: usize,
+    ) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT pattern_key, reason
+             FROM feedback
+             WHERE verdict = 'fp' AND (project_id = ?1 OR scope = 'global')
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, (max_rules.saturating_mul(2).max(10)) as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+
+        let mut rules = Vec::new();
+        let mut used_tokens = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for row in rows.flatten() {
+            let (pattern, reason) = row;
+            let dedupe_key = format!("{}::{}", pattern.to_ascii_lowercase(), reason.to_ascii_lowercase());
+            if !seen.insert(dedupe_key) {
+                continue;
+            }
+            let line = format!("- [FP Memory] {pattern}: {reason}");
+            let cost = estimate_tokens(&line);
+            if used_tokens + cost > max_tokens && !rules.is_empty() {
+                break;
+            }
+            used_tokens += cost;
+            rules.push(line);
+            if rules.len() >= max_rules {
+                break;
+            }
+        }
+        Ok(rules)
+    }
+
+    pub fn get_model_precision(
+        &self,
+        project_scope: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<ModelPrecisionRow>> {
+        let min_ts = since_ms.unwrap_or(0);
+        let conn = self.lock_conn();
+        let sql = if project_scope.is_some() {
+            "SELECT COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS mdl,
+                    SUM(CASE WHEN verdict = 'valid' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN verdict = 'fp' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN verdict = 'wontfix' THEN 1 ELSE 0 END)
+             FROM feedback
+             WHERE (project_id = ?1 OR scope = 'global') AND created_at >= ?2
+             GROUP BY mdl
+             ORDER BY mdl ASC"
+        } else {
+            "SELECT COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS mdl,
+                    SUM(CASE WHEN verdict = 'valid' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN verdict = 'fp' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN verdict = 'wontfix' THEN 1 ELSE 0 END)
+             FROM feedback
+             WHERE created_at >= ?1
+             GROUP BY mdl
+             ORDER BY mdl ASC"
+        };
+
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            let valid = r.get::<_, i64>(1)?.max(0) as usize;
+            let fp = r.get::<_, i64>(2)?.max(0) as usize;
+            let wontfix = r.get::<_, i64>(3)?.max(0) as usize;
+            let denom = valid + fp;
+            let precision_pct = if denom == 0 {
+                0.0
+            } else {
+                (valid as f64 / denom as f64) * 100.0
+            };
+            Ok(ModelPrecisionRow {
+                model: r.get(0)?,
+                valid_count: valid,
+                fp_count: fp,
+                wontfix_count: wontfix,
+                precision_pct,
+            })
+        };
+
+        let rows = if let Some(pid) = project_scope {
+            stmt.query_map(params![pid, min_ts], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map(params![min_ts], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::machine::QueueConfig;
+    use tempfile::tempdir;
+
+    #[test]
+    fn feedback_records_learned_rules_within_budget_and_computes_model_precision() {
+        let dir = tempdir().unwrap();
+        let qm = QueueManager::open(&dir.path().join("queue.db"), QueueConfig::default()).unwrap();
+
+        qm.record_feedback(&FeedbackInput {
+            project_id: "proj-a".into(),
+            job_id: Some("job-1".into()),
+            finding_id: "SEC-001".into(),
+            model: Some("qwen3:4b".into()),
+            actor: "alice".into(),
+            verdict: "fp".into(),
+            pattern_key: "prisma-sqli".into(),
+            reason: "Prisma typed where clauses are parameterized".into(),
+            scope: "project".into(),
+        })
+        .unwrap();
+        qm.record_feedback(&FeedbackInput {
+            project_id: "proj-a".into(),
+            job_id: Some("job-1".into()),
+            finding_id: "SEC-002".into(),
+            model: Some("qwen3:4b".into()),
+            actor: "alice".into(),
+            verdict: "valid".into(),
+            pattern_key: "missing-auth".into(),
+            reason: "Endpoint missed JWT guard".into(),
+            scope: "project".into(),
+        })
+        .unwrap();
+        qm.record_feedback(&FeedbackInput {
+            project_id: "proj-other".into(),
+            job_id: None,
+            finding_id: "SEC-009".into(),
+            model: Some("qwen2.5-coder:7b".into()),
+            actor: "bob".into(),
+            verdict: "fp".into(),
+            pattern_key: "md-xss".into(),
+            reason: "Markdown output is not browser HTML".into(),
+            scope: "global".into(),
+        })
+        .unwrap();
+
+        let rules = qm.load_learned_rules("proj-a", 10, 250).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|r| r.contains("prisma-sqli")));
+        assert!(rules.iter().any(|r| r.contains("md-xss")));
+
+        let precision = qm.get_model_precision(Some("proj-a"), None).unwrap();
+        let q3 = precision.iter().find(|p| p.model == "qwen3:4b").unwrap();
+        assert_eq!(q3.valid_count, 1);
+        assert_eq!(q3.fp_count, 1);
+        assert!((q3.precision_pct - 50.0).abs() < 0.01);
+    }
+}

@@ -85,7 +85,8 @@ pub fn tools_list_result() -> Value {
                     "type": "object",
                     "properties": {
                         "target": { "type": "string", "description": "Relative file or directory inside the locked project root" },
-                        "diff": { "type": "boolean", "description": "Scan only files changed in git diff" },
+                        "diff": { "type": "boolean", "description": "Smart git diff (uncommitted + untracked + auto branch-diff fallback)" },
+                        "base": { "type": "string", "description": "Optional base git ref for diff comparison (e.g. main, develop)" },
                         "focus": { "type": "string", "enum": ["all", "security", "test", "perf"] },
                         "route": { "type": "string", "enum": ["scan", "deep-audit", "summarize"], "description": "Model routing role from [routing] (default: scan)" },
                         "confirmed": { "type": "boolean", "description": "Set true along with dry_run_token after user approves CONFIRMATION_REQUIRED" },
@@ -116,6 +117,24 @@ pub fn tools_list_result() -> Value {
                         "job_id": { "type": "string", "description": "Job ID or 'latest' (default: 'latest')" },
                         "format": { "type": "string", "enum": ["md", "json"] }
                     },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "submit_feedback",
+                "description": "Record feedback on a CRUX finding (fp, valid, wontfix) so CRUX learns project false-positive rules and tracks model precision in SQLite.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "finding_id": { "type": "string", "description": "Finding ID (e.g. SEC-001)" },
+                        "verdict": { "type": "string", "enum": ["fp", "valid", "wontfix"] },
+                        "reason": { "type": "string", "description": "Short reason explaining why the finding is FP, valid, or wontfix" },
+                        "job_id": { "type": "string" },
+                        "pattern_key": { "type": "string" },
+                        "model": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["project", "global"] }
+                    },
+                    "required": ["finding_id", "verdict", "reason"],
                     "additionalProperties": false
                 }
             }

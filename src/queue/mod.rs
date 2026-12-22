@@ -1,3 +1,4 @@
+pub mod feedback;
 mod lifecycle;
 pub mod model;
 mod query;

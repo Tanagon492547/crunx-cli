@@ -7,6 +7,7 @@ pub mod orchestrator;
 pub mod redactor;
 pub mod scan_job;
 pub mod skeleton;
+pub mod stack;
 pub mod verifier;
 
 /// Fast 0-token heuristic (~4 characters per token, UTF-8 safe).

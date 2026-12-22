@@ -52,12 +52,14 @@ pub struct QueueQuery {
     pub actor: Option<String>,
 }
 
-pub async fn health() -> impl IntoResponse {
+pub async fn health(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     (
         StatusCode::OK,
         Json(json!({
             "status": "ok",
-            "version": env!("CARGO_PKG_VERSION")
+            "version": env!("CARGO_PKG_VERSION"),
+            "max_chunks_per_job": state.effective.machine.queue.max_chunks_per_job,
+            "max_request_mb": state.effective.machine.server.max_request_mb
         })),
     )
 }
@@ -220,6 +222,7 @@ pub async fn submit_job(
         total_code_tokens,
         redactions_count: 0,
         skipped_files: 0,
+        diff_source: None,
     };
 
     let invariants = extract_invariants(&brief.content, DEFAULT_INVARIANT_BUDGET_TOKENS);
@@ -477,6 +480,180 @@ pub async fn get_queue(
     };
 
     (StatusCode::OK, Json(QueueListResponse { jobs })).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StatsQuery {
+    pub project_id: Option<String>,
+    pub actor: Option<String>,
+    pub since_ms: Option<i64>,
+    #[serde(default)]
+    pub leaderboard: bool,
+    #[serde(default)]
+    pub all: bool,
+}
+
+pub async fn cancel_job(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+    Query(query): Query<JobOwnerQuery>,
+) -> impl IntoResponse {
+    if let Err(err) = authorize_and_limit_with_sessions(
+        &state.expected_token,
+        &state.queue,
+        &state.rate_limiter,
+        &headers,
+        peer_hint(&headers),
+    ) {
+        return err.into_response();
+    }
+
+    let job = match state.queue.get_job(&job_id) {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("Job '{job_id}' not found") })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    // UE-02: Remote clients may only cancel their own job.
+    if job.project_id != query.project_id || job.actor != query.actor {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "ACCESS_DENIED (UE-02): you can only cancel your own job." })),
+        )
+            .into_response();
+    }
+
+    match state.queue.cancel_job(&job_id, Some(&query.project_id)) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(crate::server::dto::CancelJobResponse {
+                job_id,
+                status: "cancelled".to_string(),
+            }),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Job '{job_id}' is already finished or cancelled.") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_stats(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<StatsQuery>,
+) -> impl IntoResponse {
+    if let Err(err) = authorize_and_limit_with_sessions(
+        &state.expected_token,
+        &state.queue,
+        &state.rate_limiter,
+        &headers,
+        peer_hint(&headers),
+    ) {
+        return err.into_response();
+    }
+
+    let scope = if query.all {
+        None
+    } else {
+        query.project_id.as_deref().filter(|s| !s.trim().is_empty())
+    };
+    let requester = query.actor.as_deref().unwrap_or("");
+    let show_names = state.queue.show_actor_names();
+
+    let actor_stats = if !query.leaderboard && !requester.is_empty() {
+        state.queue.get_actor_stats(scope, requester, query.since_ms).ok()
+    } else {
+        None
+    };
+    let mut leaderboard = if query.leaderboard {
+        state.queue.get_leaderboard(scope, query.since_ms).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !show_names {
+        for (i, row) in leaderboard.iter_mut().enumerate() {
+            if row.actor != requester {
+                row.actor = format!("dev-{:02}", i + 1);
+            }
+        }
+    }
+    let model_precision = state
+        .queue
+        .get_model_precision(scope, query.since_ms)
+        .unwrap_or_default();
+
+    (
+        StatusCode::OK,
+        Json(crate::server::dto::StatsResponse {
+            actor_stats,
+            leaderboard,
+            model_precision,
+        }),
+    )
+        .into_response()
+}
+
+pub async fn submit_feedback(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::server::dto::FeedbackRequest>,
+) -> impl IntoResponse {
+    if let Err(err) = authorize_and_limit_with_sessions(
+        &state.expected_token,
+        &state.queue,
+        &state.rate_limiter,
+        &headers,
+        peer_hint(&headers),
+    ) {
+        return err.into_response();
+    }
+
+    match state.queue.record_feedback(&crate::queue::feedback::FeedbackInput {
+        project_id: req.project_id,
+        job_id: req.job_id,
+        finding_id: req.finding_id,
+        model: req.model,
+        actor: req.actor,
+        verdict: req.verdict,
+        pattern_key: req.pattern_key,
+        reason: req.reason,
+        scope: req.scope,
+    }) {
+        Ok(id) => (
+            StatusCode::OK,
+            Json(crate::server::dto::FeedbackResponse {
+                id,
+                status: "recorded".to_string(),
+            }),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 fn peer_hint(headers: &HeaderMap) -> &str {

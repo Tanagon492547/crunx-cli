@@ -82,7 +82,50 @@ async fn handles_initialize_and_lists_exact_four_tools() {
     .unwrap();
     let list_v: Value = serde_json::from_str(&list).unwrap();
     let tools = list_v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
+}
+
+#[tokio::test]
+async fn mcp_submit_feedback_tool_records_to_sqlite() {
+    let _guard = CRUX_HOME_TEST_LOCK.lock().await;
+    let crux_home = tempdir().unwrap();
+    let repo = tempdir().unwrap();
+    setup_isolated_crux_home(crux_home.path(), false, 8);
+    std::env::set_var("CRUX_HOME", crux_home.path());
+
+    let ctx = McpContext {
+        root: Some(repo.path().to_path_buf()),
+        actor: Some("intern-athen".to_string()),
+        spawn_workers: false,
+    };
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "submit_feedback",
+            "arguments": {
+                "finding_id": "SEC-001",
+                "verdict": "fp",
+                "reason": "Prisma where clause is parameterized",
+                "pattern_key": "prisma-sqli",
+                "model": "qwen3:4b",
+                "scope": "project"
+            }
+        }
+    })
+    .to_string();
+    let reply = handle_rpc_line(&ctx, &req).await.unwrap();
+    let payload = parse_tool_payload(&reply);
+    assert_eq!(payload["status"], "RECORDED");
+
+    let qm = QueueManager::open(&crux_home.path().join("queue.db"), QueueConfig::default()).unwrap();
+    let pid = crate::identity::compute_project_id(repo.path());
+    let rules = qm.load_learned_rules(&pid, 5, 200).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(rules[0].contains("prisma-sqli"));
+
+    std::env::remove_var("CRUX_HOME");
 }
 
 #[tokio::test]

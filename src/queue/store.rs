@@ -60,6 +60,23 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_expires
     ON sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id  TEXT NOT NULL,
+    job_id      TEXT,
+    finding_id  TEXT NOT NULL,
+    model       TEXT,
+    actor       TEXT NOT NULL,
+    verdict     TEXT NOT NULL,
+    pattern_key TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    scope       TEXT NOT NULL DEFAULT 'project',
+    created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_feedback_project
+    ON feedback (project_id, verdict, created_at DESC);
 "#;
 
 pub fn open_and_migrate(db_path: &Path) -> Result<Connection> {

@@ -101,9 +101,30 @@ pub async fn execute_queue(
     Ok(())
 }
 
-pub fn execute_status(job_id: Option<String>, root: Option<PathBuf>) -> Result<()> {
+pub async fn execute_status(
+    job_id: Option<String>,
+    actor_override: Option<String>,
+    root: Option<PathBuf>,
+) -> Result<()> {
     let (project_root, effective) = load_effective_for_root(root)?;
     let project_id = compute_project_id(&project_root);
+    let current_actor = resolve_actor(actor_override.as_deref(), &project_root, &effective.project);
+
+    if let Some(ref server_url) = effective.machine.server_url {
+        let Some(ref id) = job_id else {
+            bail!("Remote mode requires a specific job ID: `crux status <JOB_ID>` (or run `crux queue --all`).");
+        };
+        let token = resolve_client_token(&effective.machine.server)?;
+        let st = remote::fetch_job_status(server_url, &token, id, &project_id, &current_actor.name).await?;
+        println!("{}", format!("CRUX Remote Job Status — {}", st.job_id).bold().cyan());
+        println!("  Project  : {}", st.project_id);
+        println!("  Actor    : {}", st.actor);
+        println!("  Status   : {}", st.status);
+        println!("  Step     : {}", st.current_step);
+        println!("  Progress : {}/{} chunks", st.completed_chunks, st.total_chunks);
+        return Ok(());
+    }
+
     let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
 
     let job = match job_id {
@@ -120,17 +141,39 @@ pub fn execute_status(job_id: Option<String>, root: Option<PathBuf>) -> Result<(
     Ok(())
 }
 
-pub fn execute_cancel(job_id: String, root: Option<PathBuf>) -> Result<()> {
+pub async fn execute_cancel(
+    job_id: String,
+    all: bool,
+    actor_override: Option<String>,
+    root: Option<PathBuf>,
+) -> Result<()> {
     let (project_root, effective) = load_effective_for_root(root)?;
     let project_id = compute_project_id(&project_root);
-    let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
+    let current_actor = resolve_actor(actor_override.as_deref(), &project_root, &effective.project);
 
-    if qm.cancel_job(&job_id, Some(&project_id))? {
-        println!("Cancelled job '{}' in project '{}'.", job_id, project_id);
+    if let Some(ref server_url) = effective.machine.server_url {
+        if all {
+            bail!("ACCESS_DENIED (UE-02): `--all` cancel is restricted to the Host Admin running directly on the Host machine.");
+        }
+        let token = resolve_client_token(&effective.machine.server)?;
+        let res = remote::cancel_remote_job(server_url, &token, &job_id, &project_id, &current_actor.name).await?;
+        println!("Cancelled remote job '{}' (status: {}).", res.job_id, res.status);
+        return Ok(());
+    }
+
+    let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
+    let scope = if all { None } else { Some(project_id.as_str()) };
+
+    if qm.cancel_job(&job_id, scope)? {
+        if all {
+            println!("Cancelled job '{}' (Host Admin override).", job_id);
+        } else {
+            println!("Cancelled job '{}' in project '{}'.", job_id, project_id);
+        }
         Ok(())
     } else {
         bail!(
-            "Unable to cancel job '{}' in project '{}' (not found, already finished, or belongs to another project).",
+            "Unable to cancel job '{}' in project '{}' (not found, already finished, or belongs to another project — Host Admins may pass `--all`).",
             job_id,
             project_id
         )

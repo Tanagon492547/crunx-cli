@@ -202,6 +202,7 @@ mod tests {
                 user_prompt: "Audit code.".to_string(),
                 max_output_tokens: 512,
                 temperature: 0.1,
+                json_schema: None,
             })
             .await
             .unwrap();

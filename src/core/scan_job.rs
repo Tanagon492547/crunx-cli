@@ -78,6 +78,19 @@ pub async fn execute_scan_job(
         Some(&progress_cb)
     };
 
+    let stack_block = spec
+        .verify_root
+        .as_deref()
+        .map(|root| {
+            let m = crate::core::stack::detect_stack_manifest(root);
+            crate::core::stack::format_stack_block(&m)
+        })
+        .unwrap_or_default();
+    let learned_block = queue
+        .and_then(|qm| qm.load_learned_rules(&spec.project_id, 10, 250).ok())
+        .map(|rules| crate::queue::feedback::format_learned_rules_block(&rules))
+        .unwrap_or_default();
+
     let orch = match run_hybrid_scan(
         OrchestratorInput {
             project_root: spec.verify_root.as_deref(),
@@ -88,6 +101,8 @@ pub async fn execute_scan_job(
             focus: spec.focus,
             context_budget_tokens: effective.machine.budget.default_context_tokens,
             max_output_tokens: effective.machine.budget.max_output_tokens,
+            stack_manifest_block: &stack_block,
+            learned_rules_block: &learned_block,
             on_progress,
         },
         provider.as_ref(),

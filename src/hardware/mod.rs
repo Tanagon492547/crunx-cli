@@ -109,6 +109,15 @@ pub fn compute_recommended_local_timeout_sec(vram_total_mb: Option<u64>) -> u64 
     }
 }
 
+/// Auto-tunes fair per-job chunk batch cap based on detected GPU VRAM.
+pub fn compute_recommended_max_chunks_per_job(vram_total_mb: Option<u64>) -> usize {
+    match vram_total_mb {
+        Some(v) if v >= 20_480 => 60,
+        Some(v) if v >= 8_192 => 30,
+        _ => 15,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +190,10 @@ mod tests {
         assert_eq!(compute_recommended_local_timeout_sec(Some(4_096)), 600);
         assert_eq!(compute_recommended_local_timeout_sec(Some(12_288)), 300);
         assert_eq!(compute_recommended_local_timeout_sec(Some(24_576)), 180);
+
+        assert_eq!(compute_recommended_max_chunks_per_job(None), 15);
+        assert_eq!(compute_recommended_max_chunks_per_job(Some(4_096)), 15);
+        assert_eq!(compute_recommended_max_chunks_per_job(Some(12_288)), 30);
+        assert_eq!(compute_recommended_max_chunks_per_job(Some(24_576)), 60);
     }
 }

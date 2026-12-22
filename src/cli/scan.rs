@@ -5,17 +5,19 @@ use chrono::Utc;
 use owo_colors::OwoColorize;
 use sha2::{Digest, Sha256};
 
+use crate::cli::batch::{merge_batch_reports, split_nodes_into_batches};
 use crate::cli::remote;
 use crate::cli::ui::print_neofetch_summary;
-use crate::cli::{ReportFormat, ScanFocus};
+use crate::cli::{FailOnSeverity, ReportFormat, ScanFocus};
 use crate::config::load_effective_for_root;
 use crate::config::machine::resolve_client_token;
 use crate::core::distiller::{distill_state_files, DistilledBrief};
 use crate::core::drift::{check_state_drift, DriftStatus};
-use crate::core::graph::{build_dependency_graph, DependencyGraph};
+use crate::core::graph::{build_dependency_graph_with_base, DependencyGraph};
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
-use crate::core::orchestrator::{plan_micro_tasks, MicroTaskPlan};
+use crate::core::orchestrator::{focus_to_tasks, plan_micro_tasks, MicroTaskPlan};
 use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
+use crate::core::stack::{detect_stack_manifest, format_stack_block};
 use crate::core::verifier::verify_receipts;
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::providers::routing::{resolve_route, RoutingRole};
@@ -23,6 +25,7 @@ use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{ensure_safe_reports_dir, write_isolated_report};
 use crate::reporters::markdown::MarkdownReporter;
+use crate::reporters::model::{Finding, FindingCategory, FindingSource, Severity};
 use crate::reporters::Reporter;
 use crate::scanners::run_enabled_scanners_async;
 use crate::server::dto::{RemoteCodeNode, SubmitJobRequest};
@@ -30,11 +33,13 @@ use crate::server::dto::{RemoteCodeNode, SubmitJobRequest};
 pub struct ScanOptions {
     pub target: Option<PathBuf>,
     pub diff: bool,
+    pub diff_base: Option<String>,
     pub dry_run: bool,
     pub focus: ScanFocus,
     pub route: RoutingRole,
     pub format: ReportFormat,
     pub ephemeral: bool,
+    pub fail_on: Option<FailOnSeverity>,
     pub quiet: bool,
     pub actor: Option<String>,
     pub root: Option<PathBuf>,
@@ -50,21 +55,44 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
     let project_id = compute_project_id(&project_root);
     let actor = resolve_actor(opts.actor.as_deref(), &project_root, &effective.project);
     let brief = distill_state_files(&project_root, &effective.project)?;
+    let stack_manifest = detect_stack_manifest(&project_root);
+    let stack_block = format_stack_block(&stack_manifest);
     let invariants = extract_invariants(&brief.content, DEFAULT_INVARIANT_BUDGET_TOKENS);
     let drift = check_state_drift(
         &project_root,
         &effective.project.project.state_files,
         effective.machine.mcp.stale_state_days,
     );
-    let graph = build_dependency_graph(
+    let graph = build_dependency_graph_with_base(
         &project_root,
         opts.target.as_deref(),
         opts.diff,
+        opts.diff_base.as_deref(),
         &effective.project,
     )?;
 
+    if !opts.quiet && !opts.dry_run {
+        if let Some(ref src) = graph.diff_source {
+            eprintln!("[crux] Smart --diff ({src}): {} file(s)", graph.nodes.len());
+        }
+    }
+
     let budget = effective.machine.budget.default_context_tokens;
     let plan = plan_micro_tasks(&brief, &invariants, &[], &graph, opts.focus, budget);
+    let tasks_per_group = focus_to_tasks(opts.focus).len().max(1);
+    let (batch_chunk_cap, batch_byte_cap) = if let Some(ref server_url) = effective.machine.server_url {
+        let lim = remote::fetch_server_limits(server_url).await;
+        (lim.max_chunks_per_job, (lim.max_request_mb * 1024 * 1024 * 3) / 4)
+    } else {
+        (effective.machine.queue.max_chunks_per_job, 8 * 1024 * 1024)
+    };
+    let batches = split_nodes_into_batches(
+        &graph.nodes,
+        &plan,
+        tasks_per_group,
+        batch_chunk_cap,
+        batch_byte_cap,
+    );
 
     if opts.dry_run {
         let route_summary = match resolve_route(&effective.machine, opts.route) {
@@ -89,6 +117,8 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
             drift.advisory.as_deref(),
             &graph,
             &plan,
+            batches.len(),
+            batch_chunk_cap,
             budget,
             effective.machine.mcp.confirm_chunks_threshold,
         );
@@ -140,49 +170,118 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| if opts.diff { "--diff".to_string() } else { ".".to_string() });
 
-    // 2. Remote Mode B: transmit ONLY redacted context (no `abs_path`) to `crux serve`
+    // 2. Remote Mode B (Fair Auto-Batching when > Host chunk/payload limit)
+    let brief_for_remote = if stack_block.is_empty() {
+        brief.content.clone()
+    } else {
+        format!("{stack_block}\n{}", brief.content)
+    };
     let (report, markdown, saved) = if let Some(ref server_url) = effective.machine.server_url {
         let token = resolve_client_token(&effective.machine.server)?;
-        let remote_req = SubmitJobRequest {
-            project_id: project_id.clone(),
-            actor: actor.name.clone(),
-            project_name,
-            target_scope,
-            focus: opts.focus.as_str().to_string(),
-            route: Some(opts.route.as_str().to_string()),
-            ephemeral: opts.ephemeral,
-            brief_content: brief.content,
-            brief_raw_tokens: brief.raw_tokens,
-            brief_tokens: brief.estimated_tokens,
-            graph_raw_code_tokens: graph.raw_code_tokens,
-            nodes: graph
-                .nodes
-                .into_iter()
-                .map(|n| RemoteCodeNode {
-                    rel_path: n.rel_path,
-                    hop: n.hop,
-                    is_skeleton: n.is_skeleton,
-                    content: n.content,
-                    estimated_tokens: n.estimated_tokens,
-                })
-                .collect(),
-            static_findings,
+        let total_batches = batches.len().max(1);
+        if total_batches > 1 && !opts.quiet {
+            eprintln!(
+                "[crux] Fair Auto-Batching: splitting {} chunk(s) into {} batch(es) (<= {} chunks/batch so teammates can share the FIFO queue).",
+                plan.len(),
+                total_batches,
+                batch_chunk_cap
+            );
+        }
+
+        let mut batch_reports = Vec::new();
+        let mut skipped_notes: Vec<Finding> = Vec::new();
+        for (bi, batch) in batches.into_iter().enumerate() {
+            if total_batches > 1 && !opts.quiet {
+                eprintln!(
+                    "[crux] Running batch {}/{} ({} file(s), ~{} chunk(s))...",
+                    bi + 1,
+                    total_batches,
+                    batch.nodes.len(),
+                    batch.estimated_chunks
+                );
+            }
+            let batch_scope = if total_batches > 1 {
+                format!("{target_scope} [batch {}/{total_batches}]", bi + 1)
+            } else {
+                target_scope.clone()
+            };
+            let batch_raw_code: usize = batch.nodes.iter().map(|n| n.estimated_tokens).sum();
+            let remote_req = SubmitJobRequest {
+                project_id: project_id.clone(),
+                actor: actor.name.clone(),
+                project_name: project_name.clone(),
+                target_scope: batch_scope.clone(),
+                focus: opts.focus.as_str().to_string(),
+                route: Some(opts.route.as_str().to_string()),
+                ephemeral: opts.ephemeral,
+                brief_content: brief_for_remote.clone(),
+                brief_raw_tokens: if bi == 0 { brief.raw_tokens } else { 0 },
+                brief_tokens: brief.estimated_tokens,
+                graph_raw_code_tokens: batch_raw_code,
+                nodes: batch
+                    .nodes
+                    .into_iter()
+                    .map(|n| RemoteCodeNode {
+                        rel_path: n.rel_path,
+                        hop: n.hop,
+                        is_skeleton: n.is_skeleton,
+                        content: n.content,
+                        estimated_tokens: n.estimated_tokens,
+                    })
+                    .collect(),
+                static_findings: if bi == 0 { static_findings.clone() } else { Vec::new() },
+            };
+
+            match remote::submit_and_wait(
+                server_url,
+                &token,
+                &remote_req,
+                effective.machine.queue.job_timeout_sec,
+                opts.quiet,
+            )
+            .await
+            {
+                Ok(r) => batch_reports.push(r),
+                Err(err) if !batch_reports.is_empty() => {
+                    if !opts.quiet {
+                        eprintln!(
+                            "[crux] Batch {}/{} failed ({err}) — preserving completed batches...",
+                            bi + 1,
+                            total_batches
+                        );
+                    }
+                    skipped_notes.push(Finding {
+                        id: "CRUX-BATCH-SKIP".to_string(),
+                        severity: Severity::P3,
+                        source: FindingSource::Static,
+                        category: FindingCategory::Bug,
+                        file: batch_scope,
+                        line: None,
+                        title: format!("Batch {}/{total_batches} skipped", bi + 1),
+                        description: format!("Batch failed ({err}); partial results preserved."),
+                        fix_suggestion: "Re-run the skipped scope or check `crux doctor`.".to_string(),
+                        evidence: None,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let mut report = if batch_reports.len() == 1 && skipped_notes.is_empty() {
+            batch_reports.remove(0)
+        } else {
+            let mut all_static = static_findings.clone();
+            all_static.extend(skipped_notes);
+            merge_batch_reports(batch_reports, &target_scope, &all_static)
         };
 
-        let mut report = remote::submit_and_wait(
-            server_url,
-            &token,
-            &remote_req,
-            effective.machine.queue.job_timeout_sec,
-            opts.quiet,
-        )
-        .await?;
-
-        // Client runs 0-Token Receipt Verifier against real local files.
+        // Client runs 0-Token Stack Post-Filter + Receipt Verifier against real local files.
         if !opts.quiet {
             eprintln!("[crux remote] Verifying receipts locally (0-token)...");
         }
+        crate::core::stack::post_filter_findings(&mut report.findings, &stack_manifest);
         verify_receipts(&project_root, &mut report.findings, &mut report.test_cases);
+        crate::core::orchestrator::finalize_findings(&mut report.findings);
 
         let markdown = MarkdownReporter.render(&report);
         let saved = write_isolated_report(
@@ -195,7 +294,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         )?;
         (report, markdown, saved)
     } else {
-        // 3. Local Mode: register job in SQLite FIFO queue & run shared executor
+        // 3. Local Mode (Fair Auto-Batching when > max_chunks_per_job)
         let queue_opt = if opts.ephemeral {
             None
         } else {
@@ -205,41 +304,95 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
             )?)
         };
 
-        let job_id = if let Some(ref qm) = queue_opt {
-            let outcome = qm.enqueue(&NewJobRequest {
-                project_id: project_id.clone(),
-                actor: actor.name.clone(),
-                project_name: project_name.clone(),
-                target: target_scope.clone(),
-                total_chunks: plan.len().max(1),
-            })?;
-            outcome.ticket().job_id.clone()
-        } else {
-            generate_ephemeral_id(&project_id, &target_scope)
-        };
+        let total_batches = batches.len().max(1);
+        if total_batches > 1 && !opts.quiet {
+            eprintln!(
+                "[crux] Auto-Batching locally: {} chunk(s) -> {} batch(es) (<= {} chunks/batch).",
+                plan.len(),
+                total_batches,
+                batch_chunk_cap
+            );
+        }
 
-        let out = execute_scan_job(
-            ScanJobSpec {
-                job_id,
-                project_id,
-                project_name,
-                actor: actor.name,
-                target_scope,
-                focus: opts.focus,
-                route: opts.route,
-                ephemeral: opts.ephemeral,
-                quiet: opts.quiet,
-                brief,
-                graph,
-                static_findings,
-                verify_root: Some(project_root.clone()),
-                report_root: project_root,
-            },
-            &effective,
-            queue_opt.as_ref(),
-        )
-        .await?;
-        (out.report, out.markdown, out.saved)
+        let mut batch_reports = Vec::new();
+        for (bi, batch) in batches.into_iter().enumerate() {
+            let batch_scope = if total_batches > 1 {
+                format!("{target_scope} [batch {}/{total_batches}]", bi + 1)
+            } else {
+                target_scope.clone()
+            };
+            let batch_raw_code: usize = batch.nodes.iter().map(|n| n.estimated_tokens).sum();
+            let batch_total_code: usize = batch.nodes.iter().map(|n| n.estimated_tokens).sum();
+            let batch_graph = DependencyGraph {
+                nodes: batch.nodes,
+                raw_code_tokens: batch_raw_code,
+                total_code_tokens: batch_total_code,
+                redactions_count: 0,
+                skipped_files: 0,
+                diff_source: None,
+            };
+            let job_id = if let Some(ref qm) = queue_opt {
+                let outcome = qm.enqueue(&NewJobRequest {
+                    project_id: project_id.clone(),
+                    actor: actor.name.clone(),
+                    project_name: project_name.clone(),
+                    target: batch_scope.clone(),
+                    total_chunks: batch.estimated_chunks.max(1),
+                })?;
+                outcome.ticket().job_id.clone()
+            } else {
+                generate_ephemeral_id(&project_id, &batch_scope)
+            };
+
+            let out = execute_scan_job(
+                ScanJobSpec {
+                    job_id,
+                    project_id: project_id.clone(),
+                    project_name: project_name.clone(),
+                    actor: actor.name.clone(),
+                    target_scope: batch_scope,
+                    focus: opts.focus,
+                    route: opts.route,
+                    ephemeral: opts.ephemeral || total_batches > 1,
+                    quiet: opts.quiet,
+                    brief: brief.clone(),
+                    graph: batch_graph,
+                    static_findings: if bi == 0 { static_findings.clone() } else { Vec::new() },
+                    verify_root: Some(project_root.clone()),
+                    report_root: project_root.clone(),
+                },
+                &effective,
+                queue_opt.as_ref(),
+            )
+            .await?;
+            batch_reports.push(out.report);
+        }
+
+        if total_batches == 1 {
+            let report = batch_reports.remove(0);
+            let markdown = MarkdownReporter.render(&report);
+            let saved = write_isolated_report(
+                &effective.reports_dir,
+                &project_root,
+                &report,
+                &markdown,
+                opts.ephemeral,
+                effective.machine.queue.retention_days,
+            )?;
+            (report, markdown, saved)
+        } else {
+            let merged = merge_batch_reports(batch_reports, &target_scope, &static_findings);
+            let markdown = MarkdownReporter.render(&merged);
+            let saved = write_isolated_report(
+                &effective.reports_dir,
+                &project_root,
+                &merged,
+                &markdown,
+                opts.ephemeral,
+                effective.machine.queue.retention_days,
+            )?;
+            (merged, markdown, saved)
+        }
     };
 
     let primary_saved_path = saved.as_ref().map(|s| match opts.format {
@@ -262,7 +415,51 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         print_neofetch_summary(&report, primary_saved_path, opts.quiet);
     }
 
+    if let Some(threshold) = opts.fail_on {
+        let count = count_findings_at_or_above(&report.findings, threshold);
+        if count > 0 {
+            bail!(
+                "CI Gate (--fail-on {:?}): found {count} finding(s) at or above threshold.",
+                threshold
+            );
+        }
+    }
+
     Ok(())
+}
+
+pub fn count_findings_at_or_above(findings: &[Finding], threshold: FailOnSeverity) -> usize {
+    let max_sev = match threshold {
+        FailOnSeverity::P0 => Severity::P0,
+        FailOnSeverity::P1 => Severity::P1,
+        FailOnSeverity::P2 => Severity::P2,
+    };
+    findings.iter().filter(|f| f.severity <= max_sev).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fail_on_gate_triggers_at_or_above_severity() {
+        let make = |sev: Severity| Finding {
+            id: "SEC-001".into(),
+            severity: sev,
+            source: FindingSource::Ai,
+            category: FindingCategory::Security,
+            file: "a.rs".into(),
+            line: Some(1),
+            title: "t".into(),
+            description: "d".into(),
+            fix_suggestion: "f".into(),
+            evidence: None,
+        };
+        let list = vec![make(Severity::P1), make(Severity::P2), make(Severity::P3)];
+        assert_eq!(count_findings_at_or_above(&list, FailOnSeverity::P0), 0);
+        assert_eq!(count_findings_at_or_above(&list, FailOnSeverity::P1), 1);
+        assert_eq!(count_findings_at_or_above(&list, FailOnSeverity::P2), 2);
+    }
 }
 
 fn generate_ephemeral_id(project_id: &str, scope: &str) -> String {
@@ -287,6 +484,8 @@ fn print_dry_run_summary(
     drift_advisory: Option<&str>,
     graph: &DependencyGraph,
     plan: &[MicroTaskPlan],
+    batch_count: usize,
+    batch_chunk_cap: usize,
     budget: usize,
     confirm_threshold: usize,
 ) {
@@ -314,11 +513,20 @@ fn print_dry_run_summary(
         brief.redactions_count,
         invariants_count
     );
+    if let Some(ref src) = graph.diff_source {
+        println!("  Diff Scope : {}", src);
+    }
     println!(
         "  Micro-Tasks: {} planned [{}]",
         plan.len(),
         task_labels.join(", ")
     );
+    if batch_count > 1 {
+        println!(
+            "  Batches    : {} fair batch(es) (<= {} chunks/batch)",
+            batch_count, batch_chunk_cap
+        );
+    }
 
     if let DriftStatus::Stale { .. } = drift_status {
         if let Some(msg) = drift_advisory {

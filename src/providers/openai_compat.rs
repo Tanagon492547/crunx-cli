@@ -23,6 +23,8 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
     max_tokens: usize,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +79,34 @@ impl OpenAiCompatProvider {
     }
 
     async fn send_request(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        let structured_format = req.json_schema.as_ref().map(|schema| {
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "crux_scan_result",
+                    "strict": true,
+                    "schema": schema
+                }
+            })
+        });
+        match self.send_with_format(req, structured_format.clone()).await {
+            Ok(resp) => Ok(resp),
+            Err(err)
+                if structured_format.is_some()
+                    && (err.to_string().contains("HTTP 400")
+                        || err.to_string().contains("HTTP 422")) =>
+            {
+                self.send_with_format(req, None).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_with_format(
+        &self,
+        req: &LlmRequest,
+        response_format: Option<serde_json::Value>,
+    ) -> Result<LlmResponse> {
         let url = format!("{}/chat/completions", self.base_url);
         let payload = ChatRequest {
             model: &self.model,
@@ -92,6 +122,7 @@ impl OpenAiCompatProvider {
             ],
             max_tokens: req.max_output_tokens,
             temperature: req.temperature,
+            response_format,
         };
 
         let mut builder = self.client.post(&url).json(&payload);
@@ -193,6 +224,7 @@ mod tests {
             user_prompt: "Scan code.".to_string(),
             max_output_tokens: 256,
             temperature: 0.1,
+            json_schema: None,
         };
 
         let resp = provider.complete(&req).await.unwrap();

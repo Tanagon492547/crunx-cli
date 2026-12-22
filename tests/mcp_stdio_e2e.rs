@@ -62,7 +62,7 @@ fn mcp_stdio_keeps_stdout_strictly_clean_jsonrpc() {
     }
 
     let r2: Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 5);
 
     let r3: Value = serde_json::from_str(lines[2]).unwrap();
     let brief_text = r3["result"]["content"][0]["text"].as_str().unwrap();

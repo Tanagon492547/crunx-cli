@@ -493,3 +493,89 @@ async fn poll_rate_limiter_allows_frequent_status_checks_without_starving_submit
         .unwrap();
     assert_eq!(q2.status(), StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn server_supports_remote_cancel_stats_feedback_and_health_limits() {
+    let dir = tempdir().unwrap();
+    let (llm_url, _llm) = spawn_mock_llm().await;
+    let (base, _) = spawn_test_server(dir.path(), llm_url, 30, 2, true).await;
+    let client = Client::new();
+
+    // 1. /api/health returns server limits for Fair Auto-Batching
+    let h: serde_json::Value = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(h["max_chunks_per_job"].as_u64().unwrap() >= 1);
+    assert_eq!(h["max_request_mb"].as_u64().unwrap(), 2);
+
+    // 2. Submit job -> bob cannot cancel alice's job (UE-02 403), alice CAN cancel (200)
+    let submit = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&sample_req("proj-a", "alice", "fn ok() {}"))
+        .send()
+        .await
+        .unwrap();
+    let ticket: SubmitJobResponse = submit.json().await.unwrap();
+
+    let bad_cancel = client
+        .post(format!(
+            "{base}/api/jobs/{}/cancel?project_id=proj-a&actor=bob",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cancel.status(), StatusCode::FORBIDDEN);
+
+    let ok_cancel = client
+        .post(format!(
+            "{base}/api/jobs/{}/cancel?project_id=proj-a&actor=alice",
+            ticket.job_id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(ok_cancel.status(), StatusCode::OK | StatusCode::CONFLICT));
+
+    // 3. Submit feedback -> /api/stats returns model precision
+    let fb = client
+        .post(format!("{base}/api/feedback"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&serde_json::json!({
+            "project_id": "proj-a",
+            "job_id": ticket.job_id,
+            "finding_id": "SEC-001",
+            "model": "qwen3:4b",
+            "actor": "alice",
+            "verdict": "fp",
+            "pattern_key": "prisma-sqli",
+            "reason": "Parameterized query",
+            "scope": "project"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fb.status(), StatusCode::OK);
+
+    let stats: serde_json::Value = client
+        .get(format!("{base}/api/stats?project_id=proj-a&actor=alice&leaderboard=true"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prec = stats["model_precision"].as_array().unwrap();
+    assert_eq!(prec.len(), 1);
+    assert_eq!(prec[0]["model"], "qwen3:4b");
+    assert_eq!(prec[0]["fp_count"], 1);
+}

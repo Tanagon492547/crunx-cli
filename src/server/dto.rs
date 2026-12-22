@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::queue::feedback::ModelPrecisionRow;
+use crate::queue::model::{ActorStatsRow, LeaderboardRow};
 use crate::reporters::model::{Finding, ScanReport};
 
 /// Code node transmitted from Remote CLI to `crux serve` (Mode B).
@@ -85,4 +87,36 @@ pub struct LoginResponse {
     pub expires_at: String,
     pub ttl_days: u32,
     pub server_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelJobResponse {
+    pub job_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsResponse {
+    pub actor_stats: Option<ActorStatsRow>,
+    pub leaderboard: Vec<LeaderboardRow>,
+    pub model_precision: Vec<ModelPrecisionRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackRequest {
+    pub project_id: String,
+    pub job_id: Option<String>,
+    pub finding_id: String,
+    pub model: Option<String>,
+    pub actor: String,
+    pub verdict: String,
+    pub pattern_key: String,
+    pub reason: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackResponse {
+    pub id: i64,
+    pub status: String,
 }

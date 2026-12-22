@@ -21,6 +21,7 @@ pub struct LlmRequest {
     pub user_prompt: String,
     pub max_output_tokens: usize,
     pub temperature: f32,
+    pub json_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]

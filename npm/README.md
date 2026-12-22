@@ -23,7 +23,9 @@ crux serve --host 0.0.0.0 --ephemeral
 
 # Client PC (web-style session login)
 crux login http://<HOST_IP>:4815
-crux scan --diff
+crux scan --diff            # Smart diff (working tree or branch vs main)
+crux queue --all            # View entire team FIFO queue
+crux feedback SEC-001 --verdict fp --reason "Explain why"
 
 # Upgraded GPU/RAM?
 crux init --rescan-hardware

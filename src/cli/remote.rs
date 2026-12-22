@@ -10,6 +10,47 @@ use crate::server::dto::{
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteLimits {
+    pub max_chunks_per_job: usize,
+    pub max_request_mb: usize,
+}
+
+impl Default for RemoteLimits {
+    fn default() -> Self {
+        Self {
+            max_chunks_per_job: 12,
+            max_request_mb: 2,
+        }
+    }
+}
+
+/// Fetches server chunk/payload limits from `GET /api/health` (safe fallback for older Hosts).
+pub async fn fetch_server_limits(server_url: &str) -> RemoteLimits {
+    let base = server_url.trim_end_matches('/');
+    let Ok(client) = Client::builder().timeout(Duration::from_secs(3)).build() else {
+        return RemoteLimits::default();
+    };
+    let Ok(resp) = client.get(format!("{base}/api/health")).send().await else {
+        return RemoteLimits::default();
+    };
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return RemoteLimits::default();
+    };
+    RemoteLimits {
+        max_chunks_per_job: body
+            .get("max_chunks_per_job")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).max(1))
+            .unwrap_or(12),
+        max_request_mb: body
+            .get("max_request_mb")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).max(1))
+            .unwrap_or(2),
+    }
+}
+
 pub async fn submit_and_wait(
     server_url: &str,
     token: &str,
@@ -105,6 +146,12 @@ pub async fn submit_and_wait(
             }
             tokio::time::sleep(Duration::from_secs(wait_sec).min(remaining)).await;
             continue;
+        }
+
+        if status_resp.status() == reqwest::StatusCode::GONE {
+            bail!(
+                "Report was already retrieved by another client (HTTP 410 Gone). Run `crux report latest` to read the saved report, or `crux queue --all` to check active jobs."
+            );
         }
 
         if !status_resp.status().is_success() {
@@ -205,4 +252,111 @@ pub async fn fetch_queue(
         .await
         .context("Failed to parse remote queue response")?;
     Ok(body.jobs)
+}
+
+pub async fn fetch_job_status(
+    server_url: &str,
+    token: &str,
+    job_id: &str,
+    project_id: &str,
+    actor: &str,
+) -> Result<JobStatusResponse> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let resp = client
+        .get(format!("{base}/api/jobs/{job_id}"))
+        .bearer_auth(token)
+        .query(&[("project_id", project_id), ("actor", actor)])
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server status error (HTTP {status}): {body}");
+    }
+    resp.json().await.context("Failed to parse remote job status")
+}
+
+pub async fn cancel_remote_job(
+    server_url: &str,
+    token: &str,
+    job_id: &str,
+    project_id: &str,
+    actor: &str,
+) -> Result<crate::server::dto::CancelJobResponse> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let resp = client
+        .post(format!("{base}/api/jobs/{job_id}/cancel"))
+        .bearer_auth(token)
+        .query(&[("project_id", project_id), ("actor", actor)])
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server cancel error (HTTP {status}): {body}");
+    }
+    resp.json().await.context("Failed to parse remote cancel response")
+}
+
+pub async fn fetch_remote_stats(
+    server_url: &str,
+    token: &str,
+    project_id: Option<&str>,
+    actor: &str,
+    since_ms: Option<i64>,
+    leaderboard: bool,
+    all: bool,
+) -> Result<crate::server::dto::StatsResponse> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let mut req = client
+        .get(format!("{base}/api/stats"))
+        .bearer_auth(token)
+        .query(&[
+            ("actor", actor),
+            ("leaderboard", if leaderboard { "true" } else { "false" }),
+            ("all", if all { "true" } else { "false" }),
+        ]);
+    if let Some(pid) = project_id {
+        req = req.query(&[("project_id", pid)]);
+    }
+    if let Some(ms) = since_ms {
+        req = req.query(&[("since_ms", ms.to_string())]);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server stats error (HTTP {status}): {body}");
+    }
+    resp.json().await.context("Failed to parse remote stats response")
+}
+
+pub async fn submit_remote_feedback(
+    server_url: &str,
+    token: &str,
+    payload: &crate::server::dto::FeedbackRequest,
+) -> Result<crate::server::dto::FeedbackResponse> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let resp = client
+        .post(format!("{base}/api/feedback"))
+        .bearer_auth(token)
+        .json(payload)
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server feedback error (HTTP {status}): {body}");
+    }
+    resp.json().await.context("Failed to parse remote feedback response")
 }

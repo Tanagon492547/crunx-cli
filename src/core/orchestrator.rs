@@ -42,10 +42,72 @@ impl MicroTaskKind {
 
     fn system_prompt(self) -> &'static str {
         match self {
-            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Verify static scanner leads, spot logic/auth/injection/PDPA flaws, and avoid false positives. Return ONLY valid JSON: {\"findings\":[{\"id\":\"SEC-01\",\"severity\":\"P0|P1|P2|P3\",\"source\":\"ai\",\"category\":\"security|bug|pdpa\",\"file\":\"...\",\"line\":1,\"title\":\"...\",\"description\":\"...\",\"fix_suggestion\":\"...\",\"evidence\":{\"file\":\"...\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact code snippet\"}}],\"test_cases\":[]}.",
-            Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design high-value edge, negative, auth, and concurrency test cases for the target code. Return ONLY valid JSON: {\"findings\":[],\"test_cases\":[{\"title\":\"...\",\"target_file\":\"...\",\"scenario_type\":\"edge|negative|auth|concurrency\",\"steps\":[\"...\"],\"expected_result\":\"...\",\"code_snippet\":null,\"evidence\":{\"file\":\"...\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact code snippet\"}}]}.",
-            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Identify unnecessary allocations, N+1 queries, blocking I/O, or memory risks. Return ONLY valid JSON: {\"findings\":[{\"id\":\"PERF-01\",\"severity\":\"P1|P2|P3\",\"source\":\"ai\",\"category\":\"perf\",\"file\":\"...\",\"line\":1,\"title\":\"...\",\"description\":\"...\",\"fix_suggestion\":\"...\",\"evidence\":{\"file\":\"...\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact code snippet\"}}],\"test_cases\":[]}.",
+            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Static scanners already cover obvious hardcoded secrets/CVEs — focus on logic, auth, authorization, injection, PDPA, and business-flow flaws static tools miss. Avoid false positives. Return ONLY valid JSON matching the schema.",
+            Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design high-value edge, negative, auth, and concurrency test cases for the target code. Return ONLY valid JSON matching the schema.",
+            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Identify unnecessary allocations, N+1 queries, blocking I/O, or memory risks. Return ONLY valid JSON matching the schema.",
         }
+    }
+
+    pub fn json_schema(self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+                            "source": { "type": "string", "enum": ["ai"] },
+                            "category": { "type": "string", "enum": ["security", "bug", "perf", "pdpa"] },
+                            "file": { "type": "string" },
+                            "line": { "type": ["integer", "null"] },
+                            "title": { "type": "string" },
+                            "description": { "type": "string" },
+                            "fix_suggestion": { "type": "string" },
+                            "evidence": {
+                                "type": ["object", "null"],
+                                "properties": {
+                                    "file": { "type": "string" },
+                                    "line_start": { "type": ["integer", "null"] },
+                                    "line_end": { "type": ["integer", "null"] },
+                                    "snippet": { "type": ["string", "null"] }
+                                },
+                                "required": ["file", "line_start", "line_end", "snippet"]
+                            }
+                        },
+                        "required": ["id", "severity", "source", "category", "file", "line", "title", "description", "fix_suggestion", "evidence"]
+                    }
+                },
+                "test_cases": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "target_file": { "type": "string" },
+                            "scenario_type": { "type": "string", "enum": ["edge", "negative", "auth", "concurrency"] },
+                            "steps": { "type": "array", "items": { "type": "string" } },
+                            "expected_result": { "type": "string" },
+                            "code_snippet": { "type": ["string", "null"] },
+                            "evidence": {
+                                "type": ["object", "null"],
+                                "properties": {
+                                    "file": { "type": "string" },
+                                    "line_start": { "type": ["integer", "null"] },
+                                    "line_end": { "type": ["integer", "null"] },
+                                    "snippet": { "type": ["string", "null"] }
+                                },
+                                "required": ["file", "line_start", "line_end", "snippet"]
+                            }
+                        },
+                        "required": ["title", "target_file", "scenario_type", "steps", "expected_result", "code_snippet", "evidence"]
+                    }
+                }
+            },
+            "required": ["findings", "test_cases"]
+        })
     }
 }
 
@@ -67,6 +129,8 @@ pub struct OrchestratorInput<'a> {
     pub focus: ScanFocus,
     pub context_budget_tokens: usize,
     pub max_output_tokens: usize,
+    pub stack_manifest_block: &'a str,
+    pub learned_rules_block: &'a str,
     pub on_progress: Option<&'a (dyn Fn(&str) + Send + Sync)>,
 }
 
@@ -220,6 +284,16 @@ pub async fn run_hybrid_scan(
     let mut resolved_model = provider.model().to_string();
 
     for task in &plan {
+        if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
+            if qm
+                .get_job(job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|j| j.status == crate::queue::model::JobStatus::Cancelled)
+            {
+                anyhow::bail!("Job '{job_id}' was cancelled");
+            }
+        }
         if let Some(cached) = checkpoint_map.get(&task.chunk_index) {
             resumed += 1;
             ai_findings.extend(cached.findings.clone());
@@ -230,6 +304,8 @@ pub async fn run_hybrid_scan(
         let user_prompt = build_micro_task_prompt(
             input.brief,
             &inv_block,
+            input.stack_manifest_block,
+            input.learned_rules_block,
             &static_block,
             input.graph,
             &task.node_indices,
@@ -241,6 +317,7 @@ pub async fn run_hybrid_scan(
             user_prompt,
             max_output_tokens: input.max_output_tokens,
             temperature: 0.1,
+            json_schema: Some(task.kind.json_schema()),
         };
 
         let chunk_label = format!(
@@ -334,6 +411,10 @@ pub async fn run_hybrid_scan(
     }
 
     let mut findings = merge_and_dedupe_findings(input.static_findings, &ai_findings);
+    if let Some(root) = input.project_root {
+        let manifest = crate::core::stack::detect_stack_manifest(root);
+        crate::core::stack::post_filter_findings(&mut findings, &manifest);
+    }
     let mut test_cases = dedupe_test_cases(&ai_tests);
     let unverified_count = if let Some(root) = input.project_root {
         if let Some(cb) = input.on_progress {
@@ -343,6 +424,7 @@ pub async fn run_hybrid_scan(
     } else {
         0
     };
+    finalize_findings(&mut findings);
 
     Ok(OrchestratorOutput {
         model: resolved_model,
@@ -429,6 +511,8 @@ fn pack_nodes_into_chunks(nodes: &[GraphNode], code_budget: usize) -> Vec<Vec<us
 fn build_micro_task_prompt(
     brief: &DistilledBrief,
     inv_block: &str,
+    stack_block: &str,
+    learned_block: &str,
     static_block: &str,
     graph: &DependencyGraph,
     node_indices: &[usize],
@@ -442,6 +526,14 @@ fn build_micro_task_prompt(
     }
     if !inv_block.is_empty() {
         prompt.push_str(inv_block);
+        prompt.push('\n');
+    }
+    if !stack_block.is_empty() {
+        prompt.push_str(stack_block);
+        prompt.push('\n');
+    }
+    if !learned_block.is_empty() {
+        prompt.push_str(learned_block);
         prompt.push('\n');
     }
     if !static_block.is_empty() {
@@ -539,7 +631,84 @@ fn category_code(cat: FindingCategory) -> u8 {
     }
 }
 
-fn dedupe_test_cases(cases: &[TestCase]) -> Vec<TestCase> {
+pub fn finalize_findings(findings: &mut Vec<Finding>) {
+    // 1. Group identical AI patterns appearing across 3+ distinct files into 1 compact entry.
+    let mut grouped_ai: BTreeMap<(u8, String), Vec<Finding>> = BTreeMap::new();
+    let mut keep = Vec::new();
+    for f in findings.drain(..) {
+        if f.source == FindingSource::Ai {
+            let norm_title = f.title.trim().to_ascii_lowercase();
+            grouped_ai
+                .entry((category_code(f.category), norm_title))
+                .or_default()
+                .push(f);
+        } else {
+            keep.push(f);
+        }
+    }
+    for (_, mut items) in grouped_ai {
+        let distinct_files: Vec<String> = {
+            let mut set = HashSet::new();
+            items
+                .iter()
+                .filter_map(|f| {
+                    let key = f.file.to_ascii_lowercase();
+                    if set.insert(key) { Some(f.file.clone()) } else { None }
+                })
+                .collect()
+        };
+        if distinct_files.len() >= 3 {
+            items.sort_by(|a, b| a.severity.cmp(&b.severity));
+            let mut head = items.remove(0);
+            let extra = distinct_files.len() - 1;
+            head.file = format!("{} (+{extra} files)", distinct_files[0]);
+            head.description = format!(
+                "{} [Grouped across {} files: {}]",
+                head.description,
+                distinct_files.len(),
+                distinct_files.join(", ")
+            );
+            keep.push(head);
+        } else {
+            keep.extend(items);
+        }
+    }
+
+    keep.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+
+    // 2. Assign unique sequential IDs to AI findings (preserving deterministic static IDs).
+    let (mut sec_n, mut bug_n, mut perf_n, mut pdpa_n) = (0usize, 0usize, 0usize, 0usize);
+    for f in &mut keep {
+        if f.source == FindingSource::Ai {
+            f.id = match f.category {
+                FindingCategory::Security => {
+                    sec_n += 1;
+                    format!("SEC-{sec_n:03}")
+                }
+                FindingCategory::Bug => {
+                    bug_n += 1;
+                    format!("BUG-{bug_n:03}")
+                }
+                FindingCategory::Perf => {
+                    perf_n += 1;
+                    format!("PERF-{perf_n:03}")
+                }
+                FindingCategory::Pdpa => {
+                    pdpa_n += 1;
+                    format!("PDPA-{pdpa_n:03}")
+                }
+            };
+        }
+    }
+    *findings = keep;
+}
+
+pub fn dedupe_test_cases(cases: &[TestCase]) -> Vec<TestCase> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for tc in cases {

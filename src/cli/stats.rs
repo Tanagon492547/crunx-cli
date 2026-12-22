@@ -4,8 +4,11 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use owo_colors::OwoColorize;
 
+use crate::cli::remote;
 use crate::config::load_effective_for_root;
+use crate::config::machine::resolve_client_token;
 use crate::identity::{compute_project_id, resolve_actor};
+use crate::queue::feedback::ModelPrecisionRow;
 use crate::queue::QueueManager;
 
 pub struct StatsOptions {
@@ -18,20 +21,53 @@ pub struct StatsOptions {
     pub root: Option<PathBuf>,
 }
 
-pub fn execute(opts: StatsOptions) -> Result<()> {
+pub async fn execute(opts: StatsOptions) -> Result<()> {
     let (project_root, effective) = load_effective_for_root(opts.root)?;
     let project_id = compute_project_id(&project_root);
     let current_actor = resolve_actor(opts.actor.as_deref(), &project_root, &effective.project);
-    let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
     let since_ms = parse_days_since_ms(&opts.days)?;
     let scope = if opts.all { None } else { Some(project_id.as_str()) };
     let scope_label = if opts.all { "All Projects" } else { project_id.as_str() };
+    let show_leaderboard = opts.leaderboard && !opts.me;
 
-    if opts.leaderboard && !opts.me {
-        let rows = qm.get_leaderboard(scope, since_ms)?;
+    let (actor_stats, leaderboard, precision, show_names) =
+        if let Some(ref server_url) = effective.machine.server_url {
+            let token = resolve_client_token(&effective.machine.server)?;
+            let resp = remote::fetch_remote_stats(
+                server_url,
+                &token,
+                scope,
+                &current_actor.name,
+                since_ms,
+                show_leaderboard,
+                opts.all,
+            )
+            .await?;
+            (
+                resp.actor_stats.unwrap_or_else(|| crate::queue::model::ActorStatsRow {
+                    actor: current_actor.name.clone(),
+                    ..Default::default()
+                }),
+                resp.leaderboard,
+                resp.model_precision,
+                true, // Server already anonymizes teammate names when `show_actor_names = false`.
+            )
+        } else {
+            let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
+            let stats = qm.get_actor_stats(scope, &current_actor.name, since_ms)?;
+            let board = if show_leaderboard {
+                qm.get_leaderboard(scope, since_ms)?
+            } else {
+                Vec::new()
+            };
+            let prec = qm.get_model_precision(scope, since_ms).unwrap_or_default();
+            (stats, board, prec, qm.show_actor_names())
+        };
+
+    if show_leaderboard {
         if opts.quiet {
-            for (idx, row) in rows.iter().enumerate() {
-                let name = display_actor_name(&row.actor, &current_actor.name, qm.show_actor_names(), idx + 1);
+            for (idx, row) in leaderboard.iter().enumerate() {
+                let name = display_actor_name(&row.actor, &current_actor.name, show_names, idx + 1);
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
                     idx + 1,
@@ -51,41 +87,41 @@ pub fn execute(opts: StatsOptions) -> Result<()> {
                 .bold()
                 .cyan()
         );
-        if rows.is_empty() {
+        if leaderboard.is_empty() {
             println!("  No completed scans recorded in this window yet.");
-            return Ok(());
-        }
-        println!(
-            "  {:<4} {:<16} {:>6} {:>10} {:>14} {:>14}",
-            "Rank", "Actor", "Jobs", "Raw Tok", "Distill Saved", "Cloud Saved"
-        );
-        println!("  {}", "-".repeat(70));
-        for (idx, row) in rows.iter().enumerate() {
-            let name = display_actor_name(&row.actor, &current_actor.name, qm.show_actor_names(), idx + 1);
+        } else {
             println!(
-                "  #{:<3} {:<16} {:>6} {:>10} {:>14} {:>14}",
-                idx + 1,
-                name,
-                row.jobs_count,
-                row.raw_context_tokens,
-                row.distill_saved_tokens,
-                row.estimated_cloud_tokens_saved.to_string().green()
+                "  {:<4} {:<16} {:>6} {:>10} {:>14} {:>14}",
+                "Rank", "Actor", "Jobs", "Raw Tok", "Distill Saved", "Cloud Saved"
             );
+            println!("  {}", "-".repeat(70));
+            for (idx, row) in leaderboard.iter().enumerate() {
+                let name = display_actor_name(&row.actor, &current_actor.name, show_names, idx + 1);
+                println!(
+                    "  #{:<3} {:<16} {:>6} {:>10} {:>14} {:>14}",
+                    idx + 1,
+                    name,
+                    row.jobs_count,
+                    row.raw_context_tokens,
+                    row.distill_saved_tokens,
+                    row.estimated_cloud_tokens_saved.to_string().green()
+                );
+            }
         }
+        print_model_precision(&precision);
         return Ok(());
     }
 
-    let stats = qm.get_actor_stats(scope, &current_actor.name, since_ms)?;
     if opts.quiet {
         println!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            stats.actor,
-            stats.jobs_count,
-            stats.raw_context_tokens,
-            stats.prompt_tokens,
-            stats.completion_tokens,
-            stats.distill_saved_tokens,
-            stats.estimated_cloud_tokens_saved
+            actor_stats.actor,
+            actor_stats.jobs_count,
+            actor_stats.raw_context_tokens,
+            actor_stats.prompt_tokens,
+            actor_stats.completion_tokens,
+            actor_stats.distill_saved_tokens,
+            actor_stats.estimated_cloud_tokens_saved
         );
         return Ok(());
     }
@@ -96,21 +132,41 @@ pub fn execute(opts: StatsOptions) -> Result<()> {
             .bold()
             .cyan()
     );
-    println!("  Actor              : {}", stats.actor);
-    println!("  Completed Scans    : {}", stats.jobs_count);
-    println!("  Raw Context Tokens : {}", stats.raw_context_tokens);
-    println!("  Prompt Tokens Used : {}", stats.prompt_tokens);
-    println!("  Completion Tokens  : {}", stats.completion_tokens);
+    println!("  Actor              : {}", actor_stats.actor);
+    println!("  Completed Scans    : {}", actor_stats.jobs_count);
+    println!("  Raw Context Tokens : {}", actor_stats.raw_context_tokens);
+    println!("  Prompt Tokens Used : {}", actor_stats.prompt_tokens);
+    println!("  Completion Tokens  : {}", actor_stats.completion_tokens);
     println!(
         "  Distill Saved      : {}",
-        stats.distill_saved_tokens.to_string().green().bold()
+        actor_stats.distill_saved_tokens.to_string().green().bold()
     );
     println!(
         "  Est. Cloud Saved   : {}",
-        stats.estimated_cloud_tokens_saved.to_string().green().bold()
+        actor_stats.estimated_cloud_tokens_saved.to_string().green().bold()
     );
+    print_model_precision(&precision);
 
     Ok(())
+}
+
+fn print_model_precision(rows: &[ModelPrecisionRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    println!();
+    println!("{}", "Model Precision (from Team Feedback)".bold().cyan());
+    println!(
+        "  {:<24} {:>6} {:>6} {:>8} {:>10}",
+        "Model", "Valid", "FP", "Wontfix", "Precision"
+    );
+    println!("  {}", "-".repeat(60));
+    for r in rows {
+        println!(
+            "  {:<24} {:>6} {:>6} {:>8} {:>9.1}%",
+            r.model, r.valid_count, r.fp_count, r.wontfix_count, r.precision_pct
+        );
+    }
 }
 
 pub fn parse_days_since_ms(days_arg: &str) -> Result<Option<i64>> {

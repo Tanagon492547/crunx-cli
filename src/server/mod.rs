@@ -30,7 +30,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/auth/logout", post(routes::auth_logout))
         .route("/api/jobs", post(routes::submit_job))
         .route("/api/jobs/{id}", get(routes::get_job_status))
+        .route("/api/jobs/{id}/cancel", post(routes::cancel_job))
         .route("/api/queue", get(routes::get_queue))
+        .route("/api/stats", get(routes::get_stats))
+        .route("/api/feedback", post(routes::submit_feedback))
         .layer(DefaultBodyLimit::max(max_bytes))
         .with_state(state)
 }
