@@ -54,7 +54,7 @@ impl Default for QueueConfig {
             db_path: PathBuf::from("~/.crux/queue.db"),
             reports_dir: PathBuf::from("~/.crux/reports"),
             retention_days: 7,
-            max_chunks_per_job: 30,
+            max_chunks_per_job: 15,
             job_timeout_sec: 900,
             show_actor_names: true,
         }
@@ -103,6 +103,10 @@ pub enum ProviderType {
     Gemini,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(rename = "type")]
@@ -112,6 +116,9 @@ pub struct ProviderConfig {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_sec: Option<u64>,
+    /// Optional: unload local Ollama model (`keep_alive: 0`) after each scan job finishes to free VRAM immediately.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unload_after_scan: bool,
     /// Captured solely to reject raw secrets in config files (Rule #3).
     #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
@@ -183,6 +190,7 @@ impl Default for MachineConfig {
                 model: "qwen2.5-coder:7b".to_string(),
                 api_key_env: None,
                 timeout_sec: None,
+                unload_after_scan: false,
                 api_key: None,
             },
         );

@@ -25,19 +25,30 @@ impl Default for RemoteLimits {
     }
 }
 
-/// Fetches server chunk/payload limits from `GET /api/health` (safe fallback for older Hosts).
-pub async fn fetch_server_limits(server_url: &str) -> RemoteLimits {
+#[derive(Debug, Clone)]
+pub struct RemoteHealth {
+    pub version: Option<String>,
+    pub active_model: Option<String>,
+    pub max_chunks_per_job: usize,
+    pub max_request_mb: usize,
+}
+
+/// Fetches server health metadata (version, active model, limits) from `GET /api/health`.
+pub async fn fetch_server_health(server_url: &str) -> Option<RemoteHealth> {
     let base = server_url.trim_end_matches('/');
-    let Ok(client) = Client::builder().timeout(Duration::from_secs(3)).build() else {
-        return RemoteLimits::default();
-    };
-    let Ok(resp) = client.get(format!("{base}/api/health")).send().await else {
-        return RemoteLimits::default();
-    };
-    let Ok(body) = resp.json::<serde_json::Value>().await else {
-        return RemoteLimits::default();
-    };
-    RemoteLimits {
+    let client = Client::builder().timeout(Duration::from_secs(3)).build().ok()?;
+    let resp = client.get(format!("{base}/api/health")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<serde_json::Value>().await.ok()?;
+    Some(RemoteHealth {
+        version: body.get("version").and_then(|v| v.as_str()).map(str::to_string),
+        active_model: body
+            .get("active_model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
         max_chunks_per_job: body
             .get("max_chunks_per_job")
             .and_then(|v| v.as_u64())
@@ -48,7 +59,18 @@ pub async fn fetch_server_limits(server_url: &str) -> RemoteLimits {
             .and_then(|v| v.as_u64())
             .map(|v| (v as usize).max(1))
             .unwrap_or(2),
-    }
+    })
+}
+
+/// Fetches server chunk/payload limits from `GET /api/health` (safe fallback for older Hosts).
+pub async fn fetch_server_limits(server_url: &str) -> RemoteLimits {
+    fetch_server_health(server_url)
+        .await
+        .map(|h| RemoteLimits {
+            max_chunks_per_job: h.max_chunks_per_job,
+            max_request_mb: h.max_request_mb,
+        })
+        .unwrap_or_default()
 }
 
 pub async fn submit_and_wait(
@@ -359,4 +381,65 @@ pub async fn submit_remote_feedback(
         bail!("CRUX server feedback error (HTTP {status}): {body}");
     }
     resp.json().await.context("Failed to parse remote feedback response")
+}
+
+pub async fn fetch_remote_feedback_list(
+    server_url: &str,
+    token: &str,
+    project_id: Option<&str>,
+    all: bool,
+    limit: usize,
+) -> Result<Vec<crate::queue::feedback::FeedbackEntry>> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let mut req = client
+        .get(format!("{base}/api/feedback"))
+        .bearer_auth(token)
+        .query(&[
+            ("all", if all { "true" } else { "false" }),
+            ("limit", &limit.to_string()),
+        ]);
+    if let Some(pid) = project_id {
+        req = req.query(&[("project_id", pid)]);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server feedback list error (HTTP {status}): {body}");
+    }
+    let body: crate::server::dto::FeedbackListResponse = resp
+        .json()
+        .await
+        .context("Failed to parse remote feedback list response")?;
+    Ok(body.entries)
+}
+
+pub async fn delete_remote_feedback(
+    server_url: &str,
+    token: &str,
+    id: i64,
+    project_id: &str,
+    actor: &str,
+) -> Result<crate::server::dto::DeleteFeedbackResponse> {
+    let base = server_url.trim_end_matches('/');
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let resp = client
+        .delete(format!("{base}/api/feedback/{id}"))
+        .bearer_auth(token)
+        .query(&[("project_id", project_id), ("actor", actor)])
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach CRUX server at {base}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("CRUX server feedback delete error (HTTP {status}): {body}");
+    }
+    resp.json()
+        .await
+        .context("Failed to parse remote feedback delete response")
 }

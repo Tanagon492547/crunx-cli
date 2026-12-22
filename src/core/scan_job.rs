@@ -59,7 +59,7 @@ pub async fn execute_scan_job(
         qm.acquire_turn(&spec.job_id, &guard, timeout).await?;
     }
 
-    let (_provider_key, is_cloud, provider) = match build_provider_for_role(&effective.machine, spec.route) {
+    let (provider_key, is_cloud, provider) = match build_provider_for_role(&effective.machine, spec.route) {
         Ok(res) => res,
         Err(err) => {
             if let Some(qm) = queue {
@@ -110,8 +110,12 @@ pub async fn execute_scan_job(
     )
     .await
     {
-        Ok(out) => out,
+        Ok(out) => {
+            maybe_unload_ollama(effective, &provider_key).await;
+            out
+        }
         Err(err) => {
+            maybe_unload_ollama(effective, &provider_key).await;
             if let Some(qm) = queue {
                 let reason = crate::cli::hints::classify_provider_error(&err);
                 let _ = qm.mark_failed(&spec.job_id, reason);
@@ -172,4 +176,19 @@ pub async fn execute_scan_job(
         markdown,
         saved,
     })
+}
+
+async fn maybe_unload_ollama(effective: &EffectiveConfig, provider_key: &str) {
+    let Some(cfg) = effective.machine.providers.get(provider_key) else {
+        return;
+    };
+    if cfg.provider_type == crate::config::machine::ProviderType::OpenaiCompatible
+        && cfg.unload_after_scan
+    {
+        let base_url = cfg
+            .base_url
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:11434/v1");
+        let _ = crate::providers::ollama::unload_ollama_model(base_url, &cfg.model).await;
+    }
 }

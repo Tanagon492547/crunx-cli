@@ -135,7 +135,8 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 | `crux logout` | Revoke the active remote session and reset `server_url`. |
 | `crux doctor` | Run diagnostics: hardware, live Pre-Flight RAM/VRAM, config/secret rules, routing, provider reachability, `UE-06` hygiene, SQLite queue, and static/CVE scanners. |
 | `crux scan [TARGET]` | Hybrid 0-token + AI scan (`--diff`, `--base <REF>`, `--dry-run`, `--focus all\|security\|test\|perf`, `--route scan\|deep-audit\|summarize`, `--deep`, `--format md\|json`, `--ephemeral`, `--fail-on p0\|p1\|p2`). Smart `--diff` auto-falls back to branch diff (`main`/`master`/`develop`); large CLI folders auto-batch fairly. |
-| `crux feedback <FINDING_ID>` | Record team feedback (`--verdict fp\|valid\|wontfix --reason "..." [--scope project\|global] [--pattern KEY] [--model NAME]`) so CRUX learns FP memory and tracks model precision in SQLite. |
+| `crux model [list \| set <MODEL>]` | Show configured providers, routing, installed Ollama models, and Remote Host active model — or update `[providers.<name>].model` safely from CLI (`--provider`, `--role`) with live Ollama verification. |
+| `crux feedback <FINDING_ID>` | Record (`--verdict fp\|valid\|wontfix --reason "..." [--scope project\|global] [--pattern KEY] [--model NAME]`), list (`--list`), or delete (`--delete <ID> [--all]`) team feedback stored in SQLite (auto-fills active model if omitted). |
 | `crux status [JOB_ID]` | Inspect job progress, chunk checkpoints, or `waiting_resources` status (local or remote Host). |
 | `crux queue [--all]` | View strict FIFO queue (scoped to current project by default; `--all` shows every teammate/project). |
 | `crux cancel <JOB_ID> [--all]` | Cancel a queued or running job (remote clients may cancel only their own job per `UE-02`; `--all` is local Host Admin override). |
@@ -303,8 +304,14 @@ crux status <JOB_ID>    # ดูสถานะงาน (รองรับท�
 crux cancel <JOB_ID>    # ยกเลิกงานของตัวเอง (เครื่องลูก)
 crux cancel <JOB_ID> --all  # ยกเลิกงานไหนก็ได้ในคิว (เฉพาะ Host Admin เครื่องแม่)
 
-# แย้ง False Positive / ยืนยันผลจริง เพื่อให้ CRUX จำไว้ใน SQLite และวัด Model Precision
-crux feedback SEC-001 --verdict fp --reason "Prisma where clause is parameterized" --pattern prisma-sqli --model qwen3:4b
+# แย้ง False Positive / ยืนยันผลจริง เพื่อให้ CRUX จำไว้ใน SQLite (เติม --model ให้อัตโนมัติถ้าไม่ระบุ)
+crux feedback SEC-001 --verdict fp --reason "Prisma where clause is parameterized" --pattern prisma-sqli
+crux feedback --list               # ดูรายการ feedback ที่บันทึกไว้
+crux feedback --delete 1           # ลบรายการที่บันทึกผิด (เจ้าของลบของตัวเองได้; Host Admin ใส่ --all)
+
+# ดูหรือสลับโมเดลจาก CLI โดยไม่ต้องเปิดแก้ไฟล์ config.toml เอง
+crux model list
+crux model set qwen3:4b --provider local_main --role scan
 ```
 
 ---
@@ -377,7 +384,7 @@ export GEMINI_API_KEY="<your-gemini-key>"
 crux init                                     # สร้าง config + สุ่ม Host Passphrase ลง ~/.crux/server.token ให้อัตโนมัติ
 crux serve --host 0.0.0.0 --port 4815 --ephemeral
 ```
-*(หากต้องการเปลี่ยนรหัส Host ใหม่ ให้รัน `crux init --rotate-token` หรือหากอัปเกรดการ์ดจอ/RAM ให้รัน `crux init --rescan-hardware` เพื่อจูน `concurrency`, `ram_headroom_percent`, `timeout_sec` และ `max_chunks_per_job` ตาม VRAM ใหม่ (`15` บน ≤6GB / `30` บน 8–16GB / `60` บน ≥20GB, ปรับเองได้ใน `~/.crux/config.toml`) โดยไม่กระทบโมเดล `[routing]` หรือ `server.token` เดิม)*
+*(หากต้องการเปลี่ยนรหัส Host ใหม่ ให้รัน `crux init --rotate-token` หรือหากอัปเกรดการ์ดจอ/RAM ให้รัน `crux init --rescan-hardware` เพื่อจูน `concurrency`, `ram_headroom_percent`, `timeout_sec` และ `max_chunks_per_job` ตาม VRAM ใหม่ (`15` บน ≤6GB / `30` บน 8–16GB / `60` บน ≥20GB, ปรับเองได้ใน `~/.crux/config.toml`) โดยไม่กระทบโมเดล `[routing]` หรือ `server.token` เดิม — สำหรับเครื่องแม่ 4GB VRAM สามารถใส่ `unload_after_scan = true` ใต้ `[providers.local_main]` เพื่อคืน VRAM ทันทีหลังจบแต่ละ job)*
 
 > **ข้อแนะนำสำหรับ Server สเปกสูง (`concurrency > 1`):**
 > ตั้ง `OLLAMA_NUM_PARALLEL=<จำนวนคิว>` บนเครื่องที่รัน Ollama เพื่อให้ทำงานขนานกันจริง (คำสั่ง `crux doctor` และ `crux serve` จะแจ้งเตือนให้หากยังไม่ได้ตั้ง)

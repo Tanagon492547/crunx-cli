@@ -488,14 +488,20 @@ async fn handle_submit_feedback(ctx: &McpContext, raw_args: Value) -> Value {
         };
     }
 
+    let explicit_model = args.model.filter(|m| !m.trim().is_empty());
     let Ok(qm) = QueueManager::open(&effective.db_path, effective.machine.queue.clone()) else {
         return wrap_tool_json(json!({ "status": "ERROR", "reason": "Failed to open queue DB" }), true);
     };
+    let resolved_model = explicit_model.or_else(|| {
+        crate::providers::routing::resolve_route(&effective.machine, RoutingRole::Scan)
+            .ok()
+            .map(|r| r.config.model.clone())
+    });
     match qm.record_feedback(&crate::queue::feedback::FeedbackInput {
         project_id,
         job_id: args.job_id,
         finding_id: args.finding_id.clone(),
-        model: args.model,
+        model: resolved_model,
         actor: actor.name,
         verdict: args.verdict,
         pattern_key,

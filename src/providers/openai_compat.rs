@@ -215,6 +215,7 @@ mod tests {
             model: "mock-local:7b".to_string(),
             api_key_env: None,
             timeout_sec: None,
+            unload_after_scan: false,
             api_key: None,
         };
 

@@ -22,7 +22,7 @@ pub async fn execute(
     let auto_ram_headroom = compute_recommended_ram_headroom_percent(profile.total_ram_mb);
     let auto_timeout = compute_recommended_local_timeout_sec(profile.vram_total_mb);
     let auto_max_chunks = compute_recommended_max_chunks_per_job(profile.vram_total_mb);
-    let installed_models = probe_ollama_tags("http://127.0.0.1:11434").await;
+    let installed_models = crate::providers::ollama::probe_ollama_models("http://127.0.0.1:11434/v1").await;
     let recommended_model = pick_recommended_ollama_model(&installed_models, profile.vram_total_mb);
     let config_path = default_machine_config_path()?;
     let token_path = default_server_token_path()?;
@@ -132,33 +132,6 @@ pub async fn execute(
     }
 
     Ok(())
-}
-
-async fn probe_ollama_tags(base_url: &str) -> Vec<String> {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()
-    else {
-        return Vec::new();
-    };
-    let Ok(resp) = client
-        .get(format!("{}/api/tags", base_url.trim_end_matches('/')))
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    let Ok(body) = resp.json::<serde_json::Value>().await else {
-        return Vec::new();
-    };
-    body.get("models")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Picks the best installed Ollama model that fits cleanly within detected VRAM.

@@ -120,3 +120,14 @@ pub struct FeedbackResponse {
     pub id: i64,
     pub status: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackListResponse {
+    pub entries: Vec<crate::queue::feedback::FeedbackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteFeedbackResponse {
+    pub id: i64,
+    pub status: String,
+}

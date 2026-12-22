@@ -37,6 +37,8 @@ max_request_mb = 2
 type = "openai-compatible"
 base_url = "http://127.0.0.1:11434/v1"
 model = "qwen2.5-coder:7b"
+# Optional: unload local Ollama model (`keep_alive: 0`) right after each scan job to free VRAM immediately.
+# unload_after_scan = true
 
 [providers.claude_deep]
 type = "anthropic"

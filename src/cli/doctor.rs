@@ -122,18 +122,36 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
         let health_url = format!("{base}/api/health");
         match client.get(&health_url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let ver = resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string));
-                let ver_text = ver
-                    .map(|v| format!(" (v{v})"))
-                    .unwrap_or_default();
+                let body = resp.json::<serde_json::Value>().await.ok();
+                let mut meta = Vec::new();
+                if let Some(v) = body
+                    .as_ref()
+                    .and_then(|b| b.get("version").and_then(|x| x.as_str()))
+                {
+                    meta.push(format!("v{v}"));
+                }
+                if let Some(m) = body
+                    .as_ref()
+                    .and_then(|b| b.get("active_model").and_then(|x| x.as_str()))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    meta.push(format!("model={m}"));
+                }
+                if let Some(c) = body
+                    .as_ref()
+                    .and_then(|b| b.get("max_chunks_per_job").and_then(|x| x.as_u64()))
+                {
+                    meta.push(format!("max_chunks={c}"));
+                }
+                let meta_text = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", meta.join(", "))
+                };
                 checks.push(CheckItem {
                     category: "Remote Host",
                     level: Level::Pass,
-                    detail: format!("ONLINE at {base}{ver_text}"),
+                    detail: format!("ONLINE at {base}{meta_text}"),
                 });
             }
             Ok(resp) => checks.push(CheckItem {
@@ -318,11 +336,46 @@ async fn check_provider(
             .trim_end_matches('/');
         let probe_url = format!("{base}/models");
         match client.get(&probe_url).send().await {
-            Ok(resp) if resp.status().is_success() => CheckItem {
-                category: "Provider",
-                level: Level::Pass,
-                detail: format!("{name} ONLINE at {base} (model={})", cfg.model),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                let mut installed: Vec<String> = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if installed.is_empty() {
+                    installed = crate::providers::ollama::probe_ollama_models(base).await;
+                }
+                if !installed.is_empty()
+                    && !crate::providers::ollama::model_matches_installed(&cfg.model, &installed)
+                {
+                    CheckItem {
+                        category: "Provider",
+                        level: Level::Warn,
+                        detail: format!(
+                            "{name} ONLINE at {base}, but model '{}' not found — run `ollama pull {}` or `crux model set <installed>`",
+                            cfg.model, cfg.model
+                        ),
+                    }
+                } else if !installed.is_empty() {
+                    CheckItem {
+                        category: "Provider",
+                        level: Level::Pass,
+                        detail: format!("{name} ONLINE at {base} (model={} verified)", cfg.model),
+                    }
+                } else {
+                    CheckItem {
+                        category: "Provider",
+                        level: Level::Pass,
+                        detail: format!("{name} ONLINE at {base} (model={})", cfg.model),
+                    }
+                }
+            }
             Ok(resp) => CheckItem {
                 category: "Provider",
                 level: Level::Warn,

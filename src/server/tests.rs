@@ -61,6 +61,7 @@ async fn spawn_test_server(
             model: "mock:7b".to_string(),
             api_key_env: None,
             timeout_sec: None,
+            unload_after_scan: false,
             api_key: None,
         },
     );
@@ -257,6 +258,7 @@ async fn session_login_expiry_and_logout_lifecycle() {
             model: "mock:7b".to_string(),
             api_key_env: None,
             timeout_sec: None,
+            unload_after_scan: false,
             api_key: None,
         },
     );
@@ -501,7 +503,7 @@ async fn server_supports_remote_cancel_stats_feedback_and_health_limits() {
     let (base, _) = spawn_test_server(dir.path(), llm_url, 30, 2, true).await;
     let client = Client::new();
 
-    // 1. /api/health returns server limits for Fair Auto-Batching
+    // 1. /api/health returns server limits and active_model for Fair Auto-Batching & clients
     let h: serde_json::Value = client
         .get(format!("{base}/api/health"))
         .send()
@@ -512,6 +514,7 @@ async fn server_supports_remote_cancel_stats_feedback_and_health_limits() {
         .unwrap();
     assert!(h["max_chunks_per_job"].as_u64().unwrap() >= 1);
     assert_eq!(h["max_request_mb"].as_u64().unwrap(), 2);
+    assert_eq!(h["active_model"].as_str(), Some("mock:7b"));
 
     // 2. Submit job -> bob cannot cancel alice's job (UE-02 403), alice CAN cancel (200)
     let submit = client
@@ -578,4 +581,78 @@ async fn server_supports_remote_cancel_stats_feedback_and_health_limits() {
     assert_eq!(prec.len(), 1);
     assert_eq!(prec[0]["model"], "qwen3:4b");
     assert_eq!(prec[0]["fp_count"], 1);
+
+    // 4. Submit feedback without `model` -> auto-fills Host's active_model (`mock:7b`)
+    let fb_auto: crate::server::dto::FeedbackResponse = client
+        .post(format!("{base}/api/feedback"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&serde_json::json!({
+            "project_id": "proj-a",
+            "job_id": ticket.job_id,
+            "finding_id": "SEC-002",
+            "model": null,
+            "actor": "alice",
+            "verdict": "valid",
+            "pattern_key": "missing-guard",
+            "reason": "Confirmed missing auth check",
+            "scope": "project"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 5. GET /api/feedback lists both entries with auto-filled model
+    let list_body: crate::server::dto::FeedbackListResponse = client
+        .get(format!("{base}/api/feedback?project_id=proj-a&limit=20"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_body.entries.len(), 2);
+    let auto_entry = list_body
+        .entries
+        .iter()
+        .find(|e| e.id == fb_auto.id)
+        .unwrap();
+    assert_eq!(auto_entry.model.as_deref(), Some("mock:7b"));
+
+    // 6. DELETE /api/feedback/{id}: bob blocked (404 UE-02), alice succeeds (200)
+    let bob_del = client
+        .delete(format!(
+            "{base}/api/feedback/{}?project_id=proj-a&actor=bob",
+            fb_auto.id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_del.status(), StatusCode::NOT_FOUND);
+
+    let alice_del = client
+        .delete(format!(
+            "{base}/api/feedback/{}?project_id=proj-a&actor=alice",
+            fb_auto.id
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_del.status(), StatusCode::OK);
+
+    let after_del: crate::server::dto::FeedbackListResponse = client
+        .get(format!("{base}/api/feedback?project_id=proj-a&limit=20"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_del.entries.len(), 1);
 }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use tokio::net::TcpListener;
 
@@ -33,7 +33,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/jobs/{id}/cancel", post(routes::cancel_job))
         .route("/api/queue", get(routes::get_queue))
         .route("/api/stats", get(routes::get_stats))
-        .route("/api/feedback", post(routes::submit_feedback))
+        .route("/api/feedback", get(routes::list_feedback).post(routes::submit_feedback))
+        .route("/api/feedback/{id}", delete(routes::delete_feedback))
         .layer(DefaultBodyLimit::max(max_bytes))
         .with_state(state)
 }

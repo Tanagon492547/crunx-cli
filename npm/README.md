@@ -21,11 +21,17 @@ crux scan --diff
 crux init
 crux serve --host 0.0.0.0 --ephemeral
 
+# Switch model / inspect installed Ollama models
+crux model list
+crux model set qwen3:4b
+
 # Client PC (web-style session login)
 crux login http://<HOST_IP>:4815
 crux scan --diff            # Smart diff (working tree or branch vs main)
 crux queue --all            # View entire team FIFO queue
 crux feedback SEC-001 --verdict fp --reason "Explain why"
+crux feedback --list        # Inspect saved feedback memory
+crux feedback --delete 1    # Delete an entry by ID
 
 # Upgraded GPU/RAM?
 crux init --rescan-hardware

@@ -88,6 +88,7 @@ mod tests {
                 model: "claude-sonnet-4-20250514".to_string(),
                 api_key_env: Some("TEST_ANTHROPIC_ROUTE_KEY".to_string()),
                 timeout_sec: None,
+                unload_after_scan: false,
                 api_key: None,
             },
         );
@@ -99,6 +100,7 @@ mod tests {
                 model: "gemini-2.5-flash".to_string(),
                 api_key_env: Some("TEST_GEMINI_ROUTE_KEY".to_string()),
                 timeout_sec: None,
+                unload_after_scan: false,
                 api_key: None,
             },
         );
@@ -143,6 +145,7 @@ mod tests {
             model: "local".to_string(),
             api_key_env: None,
             timeout_sec: None,
+            unload_after_scan: false,
             api_key: None,
         };
         let openrouter = ProviderConfig {
@@ -151,6 +154,7 @@ mod tests {
             model: "remote".to_string(),
             api_key_env: Some("OPENROUTER_API_KEY".to_string()),
             timeout_sec: None,
+            unload_after_scan: false,
             api_key: None,
         };
         let anthropic = ProviderConfig {
@@ -159,6 +163,7 @@ mod tests {
             model: "claude".to_string(),
             api_key_env: None,
             timeout_sec: None,
+            unload_after_scan: false,
             api_key: None,
         };
         let gemini = ProviderConfig {
@@ -167,6 +172,7 @@ mod tests {
             model: "gemini".to_string(),
             api_key_env: None,
             timeout_sec: None,
+            unload_after_scan: false,
             api_key: None,
         };
 

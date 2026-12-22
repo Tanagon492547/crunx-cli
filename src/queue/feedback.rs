@@ -22,6 +22,21 @@ pub struct FeedbackInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackEntry {
+    pub id: i64,
+    pub project_id: String,
+    pub job_id: Option<String>,
+    pub finding_id: String,
+    pub model: Option<String>,
+    pub actor: String,
+    pub verdict: String,
+    pub pattern_key: String,
+    pub reason: String,
+    pub scope: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelPrecisionRow {
     pub model: String,
     pub valid_count: usize,
@@ -187,6 +202,63 @@ impl QueueManager {
         };
         Ok(rows)
     }
+
+    pub fn list_feedback(
+        &self,
+        project_scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FeedbackEntry>> {
+        let clamped = limit.clamp(1, 200) as i64;
+        let conn = self.lock_conn();
+        let sql = if project_scope.is_some() {
+            "SELECT id, project_id, job_id, finding_id, model, actor, verdict, pattern_key, reason, scope, created_at
+             FROM feedback
+             WHERE project_id = ?1 OR scope = 'global'
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2"
+        } else {
+            "SELECT id, project_id, job_id, finding_id, model, actor, verdict, pattern_key, reason, scope, created_at
+             FROM feedback
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(FeedbackEntry {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                job_id: r.get(2)?,
+                finding_id: r.get(3)?,
+                model: r.get(4)?,
+                actor: r.get(5)?,
+                verdict: r.get(6)?,
+                pattern_key: r.get(7)?,
+                reason: r.get(8)?,
+                scope: r.get(9)?,
+                created_at: r.get(10)?,
+            })
+        };
+        let rows = if let Some(pid) = project_scope {
+            stmt.query_map(params![pid, clamped], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map(params![clamped], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn delete_feedback(&self, id: i64, owner_scope: Option<(&str, &str)>) -> Result<bool> {
+        let conn = self.lock_conn();
+        let changed = match owner_scope {
+            Some((project_id, actor)) => conn.execute(
+                "DELETE FROM feedback WHERE id = ?1 AND project_id = ?2 AND actor = ?3",
+                params![id, project_id, actor],
+            )?,
+            None => conn.execute("DELETE FROM feedback WHERE id = ?1", params![id])?,
+        };
+        Ok(changed > 0)
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +319,17 @@ mod tests {
         assert_eq!(q3.valid_count, 1);
         assert_eq!(q3.fp_count, 1);
         assert!((q3.precision_pct - 50.0).abs() < 0.01);
+
+        let list = qm.list_feedback(Some("proj-a"), 50).unwrap();
+        assert_eq!(list.len(), 3);
+        let first_id = list.iter().find(|e| e.finding_id == "SEC-001").unwrap().id;
+        // Wrong actor cannot delete (UE-02)
+        assert!(!qm.delete_feedback(first_id, Some(("proj-a", "bob"))).unwrap());
+        // Owner can delete
+        assert!(qm.delete_feedback(first_id, Some(("proj-a", "alice"))).unwrap());
+        // Admin (None) can delete remaining global entry
+        let other_id = list.iter().find(|e| e.finding_id == "SEC-009").unwrap().id;
+        assert!(qm.delete_feedback(other_id, None).unwrap());
+        assert_eq!(qm.list_feedback(None, 50).unwrap().len(), 1);
     }
 }

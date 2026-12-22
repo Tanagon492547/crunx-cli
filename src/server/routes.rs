@@ -53,11 +53,15 @@ pub struct QueueQuery {
 }
 
 pub async fn health(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let active_model = crate::providers::routing::resolve_route(&state.effective.machine, RoutingRole::Scan)
+        .ok()
+        .map(|r| r.config.model.clone());
     (
         StatusCode::OK,
         Json(json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
+            "active_model": active_model,
             "max_chunks_per_job": state.effective.machine.queue.max_chunks_per_job,
             "max_request_mb": state.effective.machine.server.max_request_mb
         })),
@@ -614,6 +618,14 @@ pub async fn get_stats(
         .into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct FeedbackListQuery {
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+    pub limit: Option<usize>,
+}
+
 pub async fn submit_feedback(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -629,11 +641,20 @@ pub async fn submit_feedback(
         return err.into_response();
     }
 
+    let resolved_model = req
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            crate::providers::routing::resolve_route(&state.effective.machine, RoutingRole::Scan)
+                .ok()
+                .map(|r| r.config.model.clone())
+        });
+
     match state.queue.record_feedback(&crate::queue::feedback::FeedbackInput {
         project_id: req.project_id,
         job_id: req.job_id,
         finding_id: req.finding_id,
-        model: req.model,
+        model: resolved_model,
         actor: req.actor,
         verdict: req.verdict,
         pattern_key: req.pattern_key,
@@ -650,6 +671,85 @@ pub async fn submit_feedback(
             .into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn list_feedback(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<FeedbackListQuery>,
+) -> impl IntoResponse {
+    if let Err(err) = authorize_and_limit_with_sessions(
+        &state.expected_token,
+        &state.queue,
+        &state.rate_limiter,
+        &headers,
+        peer_hint(&headers),
+    ) {
+        return err.into_response();
+    }
+
+    let scope = if query.all {
+        None
+    } else {
+        query.project_id.as_deref().filter(|s| !s.trim().is_empty())
+    };
+    let limit = query.limit.unwrap_or(50);
+
+    match state.queue.list_feedback(scope, limit) {
+        Ok(entries) => (
+            StatusCode::OK,
+            Json(crate::server::dto::FeedbackListResponse { entries }),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn delete_feedback(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<JobOwnerQuery>,
+) -> impl IntoResponse {
+    if let Err(err) = authorize_and_limit_with_sessions(
+        &state.expected_token,
+        &state.queue,
+        &state.rate_limiter,
+        &headers,
+        peer_hint(&headers),
+    ) {
+        return err.into_response();
+    }
+
+    match state
+        .queue
+        .delete_feedback(id, Some((&query.project_id, &query.actor)))
+    {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(crate::server::dto::DeleteFeedbackResponse {
+                id,
+                status: "deleted".to_string(),
+            }),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("Feedback entry #{id} not found or owned by another user (UE-02).")
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
         )
             .into_response(),

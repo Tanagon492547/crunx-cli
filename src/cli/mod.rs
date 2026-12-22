@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod feedback;
 pub mod hints;
 pub mod init;
+pub mod model;
 pub mod queue;
 pub mod remote;
 pub mod report;
@@ -23,6 +24,7 @@ Quick Start:
   Standalone (1 PC) : crux init  ->  crux scan --diff
   Host Server       : crux init  ->  crux serve --host 0.0.0.0 --ephemeral
   Client PC         : crux login http://<HOST_IP>:4815  ->  crux scan --diff
+  Switch Model      : crux model list  |  crux model set <MODEL>
   Upgraded GPU/RAM? : crux init --rescan-hardware
 
 Need help? Run `crux doctor` to check your setup, or `crux help <command>` for details.";
@@ -191,18 +193,24 @@ pub enum Commands {
         all: bool,
     },
 
-    /// Record feedback on a finding (teaches CRUX to avoid repeated false positives)
+    /// Inspect configured/installed models or switch the active model
+    Model {
+        #[command(subcommand)]
+        action: Option<model::ModelAction>,
+    },
+
+    /// Record, list, or delete feedback on findings (teaches CRUX to avoid repeated false positives)
     Feedback {
-        /// Finding ID (e.g. SEC-001)
-        finding_id: String,
+        /// Finding ID (e.g. SEC-001) — required when recording feedback
+        finding_id: Option<String>,
 
         /// Verdict: fp (false positive), valid, or wontfix
         #[arg(long)]
-        verdict: String,
+        verdict: Option<String>,
 
         /// Concise explanation of why the finding is FP / valid / wontfix
         #[arg(long)]
-        reason: String,
+        reason: Option<String>,
 
         /// Memory scope: project (default) or global
         #[arg(long, default_value = "project")]
@@ -216,9 +224,21 @@ pub enum Commands {
         #[arg(long)]
         pattern: Option<String>,
 
-        /// Optional model name for precision tracking
+        /// Optional model name for precision tracking (auto-fills active model if omitted)
         #[arg(long)]
         model: Option<String>,
+
+        /// List saved feedback entries
+        #[arg(long)]
+        list: bool,
+
+        /// Delete a feedback entry by numeric ID
+        #[arg(long, value_name = "ID")]
+        delete: Option<i64>,
+
+        /// Include/administer entries across all projects (local Host Admin override for --delete)
+        #[arg(long)]
+        all: bool,
     },
 
     /// Read the latest or a specific isolated scan report
@@ -329,6 +349,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Cancel { job_id, all } => {
             queue::execute_cancel(job_id, all, cli.actor, cli.root).await?;
         }
+        Commands::Model { action } => model::execute(action, cli.quiet, cli.root).await?,
         Commands::Feedback {
             finding_id,
             verdict,
@@ -337,6 +358,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             job,
             pattern,
             model,
+            list,
+            delete,
+            all,
         } => {
             feedback::execute(feedback::FeedbackOptions {
                 finding_id,
@@ -346,6 +370,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 job_id: job,
                 pattern_key: pattern,
                 model,
+                list,
+                delete_id: delete,
+                all,
                 quiet: cli.quiet,
                 actor: cli.actor,
                 root: cli.root,
@@ -411,6 +438,12 @@ mod tests {
             &["crux", "status", "job-123"],
             &["crux", "queue", "--all"],
             &["crux", "cancel", "job-123"],
+            &["crux", "model"],
+            &["crux", "model", "list"],
+            &["crux", "model", "set", "qwen3:4b", "--provider", "local_main", "--role", "scan"],
+            &["crux", "feedback", "--list"],
+            &["crux", "feedback", "--delete", "1"],
+            &["crux", "feedback", "SEC-001", "--verdict", "fp", "--reason", "Parameterized"],
             &["crux", "report", "latest", "--format", "json"],
             &["crux", "stats", "--leaderboard", "--days", "7", "--all"],
             &["crux", "serve", "--host", "127.0.0.1", "--port", "9000", "--ephemeral"],
@@ -426,6 +459,7 @@ mod tests {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Quick Start"));
         assert!(help.contains("crux login"));
+        assert!(help.contains("crux model"));
         assert!(help.contains("--rescan-hardware"));
     }
 
