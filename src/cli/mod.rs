@@ -2,6 +2,7 @@ pub mod auth;
 pub mod batch;
 pub mod doctor;
 pub mod feedback;
+pub mod feedback_export;
 pub mod hints;
 pub mod init;
 pub mod model;
@@ -248,6 +249,18 @@ pub enum Commands {
         #[arg(long, value_name = "ID")]
         delete: Option<i64>,
 
+        /// Export Zero-Leak diagnostic feedback & telemetry bundle as JSON
+        #[arg(long)]
+        export: bool,
+
+        /// Optional output path for --export (defaults to ~/.crux/exports/crux-feedback-YYYYMMDD-HHMMSS.json)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+
+        /// Keep real actor/project names in --export (default anonymizes as dev-01/proj-01)
+        #[arg(long)]
+        include_names: bool,
+
         /// Include/administer entries across all projects (local Host Admin override for --delete)
         #[arg(long)]
         all: bool,
@@ -374,6 +387,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             model,
             list,
             delete,
+            export,
+            out,
+            include_names,
             all,
         } => {
             feedback::execute(feedback::FeedbackOptions {
@@ -386,6 +402,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 model,
                 list,
                 delete_id: delete,
+                export,
+                out,
+                include_names,
                 all,
                 quiet: cli.quiet,
                 actor: cli.actor,
@@ -465,6 +484,8 @@ mod tests {
             &["crux", "model", "set", "qwen3:4b", "--provider", "local_main", "--role", "scan"],
             &["crux", "feedback", "--list"],
             &["crux", "feedback", "--delete", "1"],
+            &["crux", "feedback", "--export"],
+            &["crux", "feedback", "--export", "--all", "--out", "C:/tmp/diag.json", "--include-names"],
             &["crux", "feedback", "SEC-001", "--verdict", "fp", "--reason", "Parameterized"],
             &["crux", "report", "latest", "--format", "json"],
             &["crux", "stats", "--leaderboard", "--days", "7", "--all"],

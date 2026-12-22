@@ -178,18 +178,6 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
         effective.machine.mcp.stale_state_days,
     );
 
-    let target_path = args.target.as_deref().map(PathBuf::from);
-    let graph = match crate::core::graph::build_dependency_graph_with_base(
-        &project_root,
-        target_path.as_deref(),
-        args.diff,
-        args.base.as_deref(),
-        &effective.project,
-    ) {
-        Ok(g) => g,
-        Err(e) => return wrap_tool_json(json!({ "status": "ACCESS_DENIED", "reason": e.to_string() }), true),
-    };
-
     let budget = if let Some(ref server_url) = effective
         .machine
         .server_url
@@ -204,6 +192,19 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
     } else {
         effective.machine.budget.default_context_tokens
     };
+    let target_path = args.target.as_deref().map(PathBuf::from);
+    let graph = match crate::core::graph::build_dependency_graph_with_budget(
+        &project_root,
+        target_path.as_deref(),
+        args.diff,
+        args.base.as_deref(),
+        &effective.project,
+        budget,
+    ) {
+        Ok(g) => g,
+        Err(e) => return wrap_tool_json(json!({ "status": "ACCESS_DENIED", "reason": e.to_string() }), true),
+    };
+
     let plan = plan_micro_tasks(&brief, &invariants, &[], &graph, focus, budget);
 
     match evaluate_start_scan_guardrails(&GuardrailInput {

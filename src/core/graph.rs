@@ -17,6 +17,37 @@ const MAX_ENCLOSING_SKELETON_FILES: usize = 6;
 const MAX_ENCLOSING_SKELETON_TOKENS: usize = 800;
 const MAX_ENCLOSING_OVERFLOW_LINES: usize = 12;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnclosingGuardCap {
+    pub max_files: usize,
+    pub max_tokens: usize,
+    pub max_overflow_lines: usize,
+}
+
+/// Scales enclosing guard skeleton budget with the active context budget
+/// (which auto-tunes by Host GPU VRAM and syncs via `/api/health`).
+pub fn compute_enclosing_guard_cap(context_budget_tokens: usize) -> EnclosingGuardCap {
+    if context_budget_tokens >= 12_288 {
+        EnclosingGuardCap {
+            max_files: 16,
+            max_tokens: 2_400,
+            max_overflow_lines: 24,
+        }
+    } else if context_budget_tokens > 6_144 {
+        EnclosingGuardCap {
+            max_files: 10,
+            max_tokens: 1_400,
+            max_overflow_lines: 16,
+        }
+    } else {
+        EnclosingGuardCap {
+            max_files: MAX_ENCLOSING_SKELETON_FILES,
+            max_tokens: MAX_ENCLOSING_SKELETON_TOKENS,
+            max_overflow_lines: MAX_ENCLOSING_OVERFLOW_LINES,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphNode {
     pub rel_path: String,
@@ -67,6 +98,24 @@ pub fn build_dependency_graph_with_base(
     diff_base: Option<&str>,
     project_cfg: &ProjectConfig,
 ) -> Result<DependencyGraph> {
+    build_dependency_graph_with_budget(
+        project_root,
+        target,
+        diff_only,
+        diff_base,
+        project_cfg,
+        6_144,
+    )
+}
+
+pub fn build_dependency_graph_with_budget(
+    project_root: &Path,
+    target: Option<&Path>,
+    diff_only: bool,
+    diff_base: Option<&str>,
+    project_cfg: &ProjectConfig,
+    context_budget_tokens: usize,
+) -> Result<DependencyGraph> {
     let canonical_root = fs::canonicalize(project_root)
         .with_context(|| format!("Invalid project root: {}", project_root.display()))?;
     let redactor = Redactor::new(&project_cfg.scanners.redact_patterns)?;
@@ -95,8 +144,9 @@ pub fn build_dependency_graph_with_base(
     let mut enclosing_overflow = Vec::new();
     if max_hops >= 1 {
         let hop0_list: Vec<PathBuf> = visited.iter().cloned().collect();
+        let cap = compute_enclosing_guard_cap(context_budget_tokens);
         let (enclosing_paths, overflow) =
-            discover_enclosing_guards(&hop0_list, &canonical_root, &project_cfg.graph.ignore);
+            discover_enclosing_guards(&hop0_list, &canonical_root, &project_cfg.graph.ignore, cap);
         enclosing_overflow = overflow;
         for guard_path in enclosing_paths {
             if visited.insert(guard_path.clone()) {
@@ -181,12 +231,13 @@ pub fn build_dependency_graph_with_base(
 
 /// Discovers enclosing auth/middleware/layout guards along the direct ancestor path
 /// of each Hop 0 file (up to its nearest sub-app root or `canonical_root`, UE-02 safe).
-/// Keeps up to `MAX_ENCLOSING_SKELETON_FILES` / `MAX_ENCLOSING_SKELETON_TOKENS` as Hop 1 skeletons
+/// Keeps up to `cap.max_files` / `cap.max_tokens` as Hop 1 skeletons
 /// and summarizes any overflow wrappers in 1-line 0-token notes (never silently dropped).
 fn discover_enclosing_guards(
     hop0_files: &[PathBuf],
     canonical_root: &Path,
     ignore_patterns: &[String],
+    cap: EnclosingGuardCap,
 ) -> (Vec<PathBuf>, Vec<String>) {
     let hop0_set: HashSet<&Path> = hop0_files.iter().map(PathBuf::as_path).collect();
     let mut candidates: std::collections::BTreeMap<PathBuf, (u8, usize)> =
@@ -258,13 +309,12 @@ fn discover_enclosing_guards(
         };
         let skel_tokens = estimate_tokens(&extract_skeleton(&path, &raw));
 
-        if skeleton_paths.len() < MAX_ENCLOSING_SKELETON_FILES
-            && (used_tokens + skel_tokens <= MAX_ENCLOSING_SKELETON_TOKENS
-                || skeleton_paths.is_empty())
+        if skeleton_paths.len() < cap.max_files
+            && (used_tokens + skel_tokens <= cap.max_tokens || skeleton_paths.is_empty())
         {
             used_tokens += skel_tokens;
             skeleton_paths.push(path);
-        } else if overflow_summaries.len() < MAX_ENCLOSING_OVERFLOW_LINES {
+        } else if overflow_summaries.len() < cap.max_overflow_lines {
             let rel = path
                 .strip_prefix(canonical_root)
                 .unwrap_or(&path)
@@ -745,5 +795,33 @@ mod tests {
             .enclosing_overflow
             .iter()
             .any(|l| l.contains("auth/guard keywords detected")));
+    }
+
+    #[test]
+    fn scales_enclosing_guard_cap_by_context_budget() {
+        assert_eq!(
+            compute_enclosing_guard_cap(6_144),
+            EnclosingGuardCap {
+                max_files: 6,
+                max_tokens: 800,
+                max_overflow_lines: 12,
+            }
+        );
+        assert_eq!(
+            compute_enclosing_guard_cap(8_192),
+            EnclosingGuardCap {
+                max_files: 10,
+                max_tokens: 1_400,
+                max_overflow_lines: 16,
+            }
+        );
+        assert_eq!(
+            compute_enclosing_guard_cap(12_288),
+            EnclosingGuardCap {
+                max_files: 16,
+                max_tokens: 2_400,
+                max_overflow_lines: 24,
+            }
+        );
     }
 }

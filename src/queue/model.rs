@@ -134,3 +134,23 @@ pub struct LeaderboardRow {
     pub distill_saved_tokens: u64,
     pub estimated_cloud_tokens_saved: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobTelemetryRow {
+    pub id: String,
+    pub project_id: String,
+    pub actor: String,
+    pub target: String,
+    pub status: String,
+    pub current_step: String,
+    pub total_chunks: usize,
+    pub completed_chunks: usize,
+    pub raw_context_tokens: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub distill_saved_tokens: u64,
+    pub provider_mode: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}

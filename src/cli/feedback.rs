@@ -22,6 +22,9 @@ pub struct FeedbackOptions {
     pub model: Option<String>,
     pub list: bool,
     pub delete_id: Option<i64>,
+    pub export: bool,
+    pub out: Option<PathBuf>,
+    pub include_names: bool,
     pub all: bool,
     pub quiet: bool,
     pub actor: Option<String>,
@@ -38,6 +41,22 @@ pub async fn execute(opts: FeedbackOptions) -> Result<()> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if opts.export {
+        return crate::cli::feedback_export::execute_export(
+            crate::cli::feedback_export::ExportRequest {
+                project_root: &project_root,
+                project_id: &project_id,
+                effective: &effective,
+                remote_url,
+                all: opts.all,
+                out_path: opts.out,
+                include_names: opts.include_names,
+                quiet: opts.quiet,
+            },
+        )
+        .await;
+    }
 
     if opts.list {
         let entries = if let Some(server_url) = remote_url {
@@ -114,7 +133,7 @@ pub async fn execute(opts: FeedbackOptions) -> Result<()> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "Missing FINDING_ID. Usage: `crux feedback SEC-001 --verdict fp --reason \"...\"` (or `--list` / `--delete <ID>`)"
+                "Missing FINDING_ID. Usage: `crux feedback SEC-001 --verdict fp --reason \"...\"` (or `--list` / `--delete <ID>` / `--export`)"
             )
         })?;
     let verdict = opts.verdict.filter(|s| !s.trim().is_empty()).ok_or_else(|| {

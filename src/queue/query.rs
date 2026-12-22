@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 
-use crate::queue::model::{ActorStatsRow, JobRecord, LeaderboardRow};
+use crate::queue::model::{ActorStatsRow, JobRecord, JobTelemetryRow, LeaderboardRow};
 use crate::queue::store::row_to_job;
 use crate::queue::QueueManager;
 
@@ -163,6 +163,66 @@ impl QueueManager {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             stmt.query_map(params![min_ts], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn list_recent_jobs_telemetry(
+        &self,
+        project_scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<JobTelemetryRow>> {
+        let clamped = limit.clamp(1, 100) as i64;
+        let conn = self.lock_conn();
+        let sql = if project_scope.is_some() {
+            "SELECT id, project_id, actor, target, status, current_step,
+                    total_chunks, completed_chunks,
+                    raw_context_tokens, prompt_tokens, completion_tokens,
+                    distill_saved_tokens, provider_mode,
+                    created_at, started_at, finished_at
+             FROM jobs
+             WHERE project_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2"
+        } else {
+            "SELECT id, project_id, actor, target, status, current_step,
+                    total_chunks, completed_chunks,
+                    raw_context_tokens, prompt_tokens, completion_tokens,
+                    distill_saved_tokens, provider_mode,
+                    created_at, started_at, finished_at
+             FROM jobs
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?1"
+        };
+
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(JobTelemetryRow {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                actor: r.get(2)?,
+                target: r.get(3)?,
+                status: r.get(4)?,
+                current_step: r.get(5)?,
+                total_chunks: r.get::<_, i64>(6)?.max(0) as usize,
+                completed_chunks: r.get::<_, i64>(7)?.max(0) as usize,
+                raw_context_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                prompt_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+                completion_tokens: r.get::<_, i64>(10)?.max(0) as u64,
+                distill_saved_tokens: r.get::<_, i64>(11)?.max(0) as u64,
+                provider_mode: r.get(12)?,
+                created_at: r.get(13)?,
+                started_at: r.get(14)?,
+                finished_at: r.get(15)?,
+            })
+        };
+
+        let rows = if let Some(pid) = project_scope {
+            stmt.query_map(params![pid, clamped], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map(params![clamped], map_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)

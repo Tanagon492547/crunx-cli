@@ -13,7 +13,7 @@ use crate::config::load_effective_for_root;
 use crate::config::machine::resolve_client_token;
 use crate::core::distiller::{distill_state_files, DistilledBrief};
 use crate::core::drift::{check_state_drift, DriftStatus};
-use crate::core::graph::{build_dependency_graph_with_base, DependencyGraph};
+use crate::core::graph::{build_dependency_graph_with_budget, DependencyGraph};
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
 use crate::core::orchestrator::{focus_to_tasks, plan_micro_tasks, MicroTaskPlan};
 use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
@@ -68,20 +68,6 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         &effective.project.project.state_files,
         effective.machine.mcp.stale_state_days,
     );
-    let graph = build_dependency_graph_with_base(
-        &project_root,
-        opts.target.as_deref(),
-        opts.diff,
-        opts.diff_base.as_deref(),
-        &effective.project,
-    )?;
-
-    if !opts.quiet && !opts.dry_run {
-        if let Some(ref src) = graph.diff_source {
-            eprintln!("[crux] Smart --diff ({src}): {} file(s)", graph.nodes.len());
-        }
-    }
-
     let remote_limits = if let Some(ref server_url) = effective.machine.server_url {
         Some(remote::fetch_server_limits(server_url).await)
     } else {
@@ -90,6 +76,21 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
     let budget = remote_limits
         .and_then(|l| l.context_budget_tokens)
         .unwrap_or(effective.machine.budget.default_context_tokens);
+    let graph = build_dependency_graph_with_budget(
+        &project_root,
+        opts.target.as_deref(),
+        opts.diff,
+        opts.diff_base.as_deref(),
+        &effective.project,
+        budget,
+    )?;
+
+    if !opts.quiet && !opts.dry_run {
+        if let Some(ref src) = graph.diff_source {
+            eprintln!("[crux] Smart --diff ({src}): {} file(s)", graph.nodes.len());
+        }
+    }
+
     let plan = plan_micro_tasks(&brief, &invariants, &[], &graph, opts.focus, budget);
     let tasks_per_group = focus_to_tasks(opts.focus).len().max(1);
     let (batch_chunk_cap, batch_byte_cap) = if let Some(lim) = remote_limits {
