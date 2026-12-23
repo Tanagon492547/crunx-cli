@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -30,14 +30,21 @@ pub async fn execute_login(
     let secret = match passphrase {
         Some(p) if !p.trim().is_empty() => p.trim().to_string(),
         _ => {
-            eprint!("Enter Host passphrase (from Host's ~/.crux/server.token): ");
-            let _ = io::stderr().flush();
-            let mut line = String::new();
-            io::stdin()
-                .lock()
-                .read_line(&mut line)
-                .context("Failed to read passphrase from stdin")?;
-            let trimmed = line.trim().to_string();
+            let trimmed = if io::IsTerminal::is_terminal(&io::stdin()) {
+                rpassword::prompt_password(
+                    "Enter Host passphrase (hidden, from Host's ~/.crux/server.token): ",
+                )
+                .context("Failed to read passphrase")?
+                .trim()
+                .to_string()
+            } else {
+                let mut line = String::new();
+                io::stdin()
+                    .lock()
+                    .read_line(&mut line)
+                    .context("Failed to read passphrase from stdin")?;
+                line.trim().to_string()
+            };
             if trimmed.is_empty() {
                 bail!("Passphrase cannot be empty.");
             }

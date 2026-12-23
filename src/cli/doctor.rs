@@ -324,17 +324,25 @@ async fn check_provider(
         };
     }
 
-    // Secret Shield: only inspect presence of env var; NEVER print its value.
-    if let Some(ref env_var) = cfg.api_key_env {
-        let is_set = std::env::var(env_var).is_ok_and(|v| !v.trim().is_empty());
-        if !is_set {
-            return CheckItem {
-                category: "Provider",
-                level: Level::Warn,
-                detail: format!("{name} ({:?}, model={}): env `{env_var}` is MISSING", cfg.provider_type, cfg.model),
-            };
+    // Secret Shield: only inspect presence/source; NEVER print key values.
+    let resolved_key = if cfg.api_key_env.is_some() {
+        match crate::providers::resolve_api_key_with_source(cfg) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let env_var = cfg.api_key_env.as_deref().unwrap_or("");
+                return CheckItem {
+                    category: "Provider",
+                    level: Level::Warn,
+                    detail: format!(
+                        "{name} ({:?}, model={}): key `{env_var}` is MISSING (set env or run `crux model connect`)",
+                        cfg.provider_type, cfg.model
+                    ),
+                };
+            }
         }
-    }
+    } else {
+        None
+    };
 
     if cfg.provider_type == ProviderType::OpenaiCompatible {
         let base = cfg
@@ -343,8 +351,27 @@ async fn check_provider(
             .unwrap_or("http://127.0.0.1:11434/v1")
             .trim_end_matches('/');
         let probe_url = format!("{base}/models");
-        match client.get(&probe_url).send().await {
+        let mut req_builder = client.get(&probe_url);
+        if let Some((ref key, _)) = resolved_key {
+            req_builder = req_builder.bearer_auth(key);
+        }
+        match req_builder.send().await {
             Ok(resp) if resp.status().is_success() => {
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if content_type.contains("text/html") {
+                    return CheckItem {
+                        category: "Provider",
+                        level: Level::Warn,
+                        detail: format!(
+                            "{name} at {base} returned HTML instead of JSON — check `base_url` (missing `/v1`?)"
+                        ),
+                    };
+                }
                 let mut installed: Vec<String> = resp
                     .json::<serde_json::Value>()
                     .await
@@ -401,11 +428,18 @@ async fn check_provider(
             },
         }
     } else {
-        let key_note = cfg
-            .api_key_env
-            .as_deref()
-            .map(|e| format!("env `{e}` SET (***)"))
-            .unwrap_or_else(|| "no key env".to_string());
+        let key_note = match resolved_key {
+            Some((_, crate::providers::ApiKeySource::EnvVar(env))) => {
+                format!("key `{env}` SET (env)")
+            }
+            Some((_, crate::providers::ApiKeySource::SecretFile(_))) => {
+                format!(
+                    "key `{}` SET (secret file)",
+                    cfg.api_key_env.as_deref().unwrap_or("key")
+                )
+            }
+            None => "no key env".to_string(),
+        };
         CheckItem {
             category: "Provider",
             level: Level::Pass,

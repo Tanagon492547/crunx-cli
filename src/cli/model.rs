@@ -5,6 +5,7 @@ use clap::Subcommand;
 use owo_colors::OwoColorize;
 
 use crate::cli::init::pick_recommended_ollama_model;
+use crate::cli::model_connect::{ConnectArgs, ConnectProviderType, ConnectRole};
 use crate::cli::remote;
 use crate::config::machine::{MachineConfig, ProviderType};
 use crate::config::{
@@ -32,6 +33,58 @@ pub enum ModelAction {
         #[arg(long, value_enum)]
         role: Option<RoutingRole>,
     },
+
+    /// Securely connect a Cloud or custom OpenAI-compatible AI provider (hidden key prompt)
+    Connect {
+        /// Preset: gemini, claude, openrouter, openai, deepseek, or custom
+        preset: String,
+
+        /// Custom provider key under [providers.*] (auto-sanitized, e.g. ai.psu.blue -> ai_psu_blue)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// API base URL (required for `custom`, e.g. https://ai.psu.blue/v1)
+        #[arg(long)]
+        base_url: Option<String>,
+
+        /// Model ID (required for `custom`, e.g. qwen/qwen4-35b-a3b)
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Secret env-var / vault name (e.g. PSU_API_KEY)
+        #[arg(long)]
+        env_var: Option<String>,
+
+        /// Protocol type override for `custom` providers
+        #[arg(long, value_enum)]
+        provider_type: Option<ConnectProviderType>,
+
+        /// Routing role(s) to point at this provider
+        #[arg(long, value_enum, default_value_t = ConnectRole::All)]
+        role: ConnectRole,
+
+        /// Optional default_context_tokens override (auto-bumps <=8192 to 16384 for Cloud scan)
+        #[arg(long)]
+        context: Option<usize>,
+
+        /// Read API key from stdin instead of interactive hidden prompt (CI/scripts)
+        #[arg(long)]
+        api_key_stdin: bool,
+
+        /// Connect without an API key (e.g. local LAN vLLM / Ollama)
+        #[arg(long)]
+        no_key: bool,
+    },
+
+    /// Remove a connected provider, reset routing to local_main, and delete its stored secret
+    Disconnect {
+        /// Provider key under [providers.*] (cannot remove `local_main`)
+        provider: String,
+
+        /// Keep the stored ~/.crux/secrets/<ENV>.key file on disk
+        #[arg(long)]
+        keep_secret: bool,
+    },
 }
 
 pub async fn execute(
@@ -46,6 +99,37 @@ pub async fn execute(
             provider,
             role,
         } => execute_set(&model, &provider, role, quiet).await,
+        ModelAction::Connect {
+            preset,
+            name,
+            base_url,
+            model,
+            env_var,
+            provider_type,
+            role,
+            context,
+            api_key_stdin,
+            no_key,
+        } => {
+            crate::cli::model_connect::execute_connect(ConnectArgs {
+                preset,
+                name,
+                base_url,
+                model,
+                env_var,
+                provider_type,
+                role,
+                context,
+                api_key_stdin,
+                no_key,
+                quiet,
+            })
+            .await
+        }
+        ModelAction::Disconnect {
+            provider,
+            keep_secret,
+        } => crate::cli::model_connect::execute_disconnect(&provider, keep_secret, quiet).await,
     }
 }
 

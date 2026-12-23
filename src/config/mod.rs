@@ -1,5 +1,6 @@
 pub mod machine;
 pub mod project;
+pub mod secrets;
 
 use std::fs;
 use std::path::{Path, PathBuf};

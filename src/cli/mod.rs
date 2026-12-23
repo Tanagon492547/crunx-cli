@@ -6,6 +6,7 @@ pub mod feedback_export;
 pub mod hints;
 pub mod init;
 pub mod model;
+pub mod model_connect;
 pub mod queue;
 pub mod remote;
 pub mod report;
@@ -496,6 +497,9 @@ mod tests {
             &["crux", "model"],
             &["crux", "model", "list"],
             &["crux", "model", "set", "qwen3:4b", "--provider", "local_main", "--role", "scan"],
+            &["crux", "model", "connect", "gemini", "--api-key-stdin"],
+            &["crux", "model", "connect", "custom", "--name", "ai.psu.blue", "--base-url", "https://ai.psu.blue/v1", "--model", "qwen/qwen4-35b-a3b", "--env-var", "PSU_API_KEY", "--role", "all"],
+            &["crux", "model", "disconnect", "psu_ai"],
             &["crux", "feedback", "--list"],
             &["crux", "feedback", "--delete", "1"],
             &["crux", "feedback", "--export"],

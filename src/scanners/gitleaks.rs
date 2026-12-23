@@ -40,14 +40,31 @@ impl StaticScanner for GitleaksScanner {
     }
 
     fn scan(&self, target: &Path) -> Result<ScannerRunResult> {
-        let report_file = std::env::temp_dir().join(format!(
-            "crux-gitleaks-{}-{}.json",
-            std::process::id(),
-            Utc::now().timestamp_millis()
-        ));
+        let stamp = format!("{}-{}", std::process::id(), Utc::now().timestamp_millis());
+        let report_file = std::env::temp_dir().join(format!("crux-gitleaks-{stamp}.json"));
+        let temp_cfg_file = if !target.join(".gitleaks.toml").is_file() {
+            let p = std::env::temp_dir().join(format!("crux-gitleaks-cfg-{stamp}.toml"));
+            let cfg_toml = r#"[extend]
+useDefault = true
 
-        let status = Command::new("gitleaks")
-            .args(["detect", "--no-git", "--exit-code", "0", "--report-format", "json"])
+[allowlist]
+description = "CRUX skip build/cache/vendor directories for fast scans"
+paths = [
+  '''(^|[\\/])(target|node_modules|\.next|\.nuxt|\.svelte-kit|dist|build|out|\.venv|venv|__pycache__|coverage|\.cache|\.git)([\\/]|$)''',
+  '''(^|[\\/])\.env(\..+)?\.local$''',
+]
+"#;
+            fs::write(&p, cfg_toml).ok().map(|_| p)
+        } else {
+            None
+        };
+
+        let mut cmd = Command::new("gitleaks");
+        cmd.args(["detect", "--no-git", "--exit-code", "0", "--report-format", "json"]);
+        if let Some(ref cfg_path) = temp_cfg_file {
+            cmd.arg("--config").arg(cfg_path);
+        }
+        let status = cmd
             .arg("--source")
             .arg(target)
             .arg("--report-path")
@@ -57,6 +74,9 @@ impl StaticScanner for GitleaksScanner {
 
         let raw = fs::read_to_string(&report_file).unwrap_or_default();
         let _ = fs::remove_file(&report_file);
+        if let Some(cfg_path) = temp_cfg_file {
+            let _ = fs::remove_file(cfg_path);
+        }
 
         if !status.success() && raw.trim().is_empty() {
             return Ok(ScannerRunResult {

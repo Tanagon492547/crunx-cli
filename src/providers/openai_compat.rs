@@ -27,6 +27,7 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
     max_tokens: usize,
     temperature: f32,
+    stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<serde_json::Value>,
 }
@@ -227,7 +228,10 @@ impl OpenAiCompatProvider {
             Err(err)
                 if structured_format.is_some()
                     && (err.to_string().contains("HTTP 400")
-                        || err.to_string().contains("HTTP 422")) =>
+                        || err.to_string().contains("HTTP 422")
+                        || err
+                            .to_string()
+                            .contains("Failed to parse OpenAI-compatible JSON response")) =>
             {
                 self.send_with_format(req, None).await
             }
@@ -255,6 +259,7 @@ impl OpenAiCompatProvider {
             ],
             max_tokens: req.max_output_tokens,
             temperature: req.temperature,
+            stream: false,
             response_format,
         };
 
@@ -271,20 +276,37 @@ impl OpenAiCompatProvider {
         })?;
 
         let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("unknown")
+            .to_string();
+        let raw_body = resp
+            .text()
+            .await
+            .context("Failed to read OpenAI-compatible response body")?;
+
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             bail!(
                 "Provider '{}' returned HTTP {}: {}",
                 self.name,
                 status,
-                body.chars().take(240).collect::<String>()
+                raw_body.chars().take(240).collect::<String>()
             );
         }
 
-        let parsed: ChatResponse = resp
-            .json()
-            .await
-            .context("Failed to parse OpenAI-compatible JSON response")?;
+        let cleaned = strip_sse_keepalive_lines(&raw_body);
+        let parsed: ChatResponse = serde_json::from_str(&cleaned).map_err(|err| {
+            let preview = if cleaned.is_empty() {
+                "<empty body>".to_string()
+            } else {
+                cleaned.chars().take(160).collect::<String>()
+            };
+            anyhow::anyhow!(
+                "Failed to parse OpenAI-compatible JSON response (HTTP {status}, Content-Type: {content_type}, body: {preview}): {err}"
+            )
+        })?;
 
         let content = parsed
             .choices
@@ -300,6 +322,19 @@ impl OpenAiCompatProvider {
             model: parsed.model.unwrap_or_else(|| self.model.clone()),
         })
     }
+}
+
+/// Strips OpenRouter-style SSE keep-alive comment lines (e.g. `: OPENROUTER PROCESSING`)
+/// emitted before the JSON completion payload when reasoning models run longer.
+pub(crate) fn strip_sse_keepalive_lines(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !(trimmed.is_empty() || trimmed.starts_with(':'))
+        })
+        .collect();
+    lines.join("\n")
 }
 
 impl LlmProvider for OpenAiCompatProvider {
@@ -478,5 +513,71 @@ mod tests {
         assert!(req1.starts_with("POST /api/chat "));
         assert!(req2.starts_with("POST /v1/chat/completions "));
         assert_eq!(resp.model, "compat:7b");
+    }
+
+    #[test]
+    fn strips_openrouter_keepalive_comments_and_parses_chat_response() {
+        let raw = "\n: OPENROUTER PROCESSING\n\n: keepalive\n{\"model\":\"qwen/qwen4-35b-a3b\",\"choices\":[{\"message\":{\"content\":\"{\\\"findings\\\":[]}\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n";
+        let cleaned = strip_sse_keepalive_lines(raw);
+        let parsed: ChatResponse = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("qwen/qwen4-35b-a3b"));
+        assert_eq!(
+            parsed.choices[0].message.content.as_deref(),
+            Some("{\"findings\":[]}")
+        );
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_plain_chat_when_structured_response_fails_to_decode() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            // 1. Structured json_schema attempt returns empty 200 OK body.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = s1.read(&mut buf).await;
+            let r1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s1.write_all(r1.as_bytes()).await.unwrap();
+
+            // 2. Fallback attempt without response_format returns OpenRouter keep-alive + valid JSON.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap_or(0);
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_string();
+            let body = ": OPENROUTER PROCESSING\n{\"model\":\"qwen/qwen4-35b-a3b\",\"choices\":[{\"message\":{\"content\":\"{\\\"findings\\\":[]}\"}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":12}}";
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            req2
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen/qwen4-35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: None,
+            api_key: None,
+        };
+
+        let provider = OpenAiCompatProvider::from_config("psu_ai", &cfg).unwrap();
+        let req = LlmRequest {
+            system_prompt: "You are CRUX.".to_string(),
+            user_prompt: "Scan code.".to_string(),
+            max_output_tokens: 256,
+            temperature: 0.1,
+            json_schema: Some(serde_json::json!({"type": "object"})),
+        };
+
+        let resp = provider.complete(&req).await.unwrap();
+        let req2 = server.await.unwrap();
+        assert!(req2.contains("\"stream\":false"));
+        assert!(!req2.contains("response_format"));
+        assert_eq!(resp.model, "qwen/qwen4-35b-a3b");
     }
 }
