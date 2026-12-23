@@ -21,9 +21,14 @@ crux scan --diff
 crux init
 crux serve --host 0.0.0.0 --ephemeral
 
-# Switch model / inspect installed Ollama models
+# Switch model / connect Cloud or custom AI gateway securely (hidden key vault)
 crux model list
 crux model set qwen3:4b
+crux model connect openrouter --model qwen/qwen3-32b --role all
+
+# Fast 0-token sweep or attach custom spec/plan docs
+crux scan --static-only
+crux scan --diff --spec docs/plan.md
 
 # Client PC (web-style session login)
 crux login http://<HOST_IP>:4815
