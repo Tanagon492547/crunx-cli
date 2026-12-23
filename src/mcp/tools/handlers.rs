@@ -5,13 +5,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::cli::ScanFocus;
-use crate::config::{load_effective_for_root, EffectiveConfig};
-use crate::core::distiller::{distill_state_files, distill_state_files_with_extras, DistilledBrief};
+use crate::config::load_effective_for_root;
+use crate::core::distiller::{distill_state_files, distill_state_files_with_extras};
 use crate::core::drift::check_state_drift;
-use crate::core::graph::DependencyGraph;
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
 use crate::core::orchestrator::plan_micro_tasks;
-use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::mcp::guardrails::{
     evaluate_start_scan_guardrails, find_nearby_git_repos, validate_target_within_root,
@@ -22,78 +20,10 @@ use crate::providers::routing::RoutingRole;
 use crate::queue::model::NewJobRequest;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::resolve_report_path;
-use crate::scanners::run_enabled_scanners_async;
+use super::scan_runner::{spawn_background_scan, BackgroundScanJob};
+use super::{McpContext, ReportArgs, StartScanArgs, StatusArgs};
 
-#[derive(Debug, Clone)]
-pub struct McpContext {
-    pub root: Option<PathBuf>,
-    pub actor: Option<String>,
-    /// Allows unit tests to disable spawning background LLM tasks while testing guardrails/queue.
-    pub spawn_workers: bool,
-}
-
-impl McpContext {
-    pub fn new(root: Option<PathBuf>, actor: Option<String>) -> Self {
-        Self {
-            root,
-            actor,
-            spawn_workers: true,
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct StartScanArgs {
-    target: Option<String>,
-    #[serde(default)]
-    diff: bool,
-    #[serde(default)]
-    base: Option<String>,
-    #[serde(default)]
-    spec_files: Vec<String>,
-    #[serde(default)]
-    focus: Option<String>,
-    #[serde(default)]
-    route: Option<String>,
-    #[serde(default)]
-    confirmed: bool,
-    #[serde(default)]
-    dry_run_token: Option<String>,
-    #[serde(default)]
-    ephemeral: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct StatusArgs {
-    job_id: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ReportArgs {
-    #[serde(default)]
-    job_id: Option<String>,
-    #[serde(default)]
-    format: Option<String>,
-}
-
-pub async fn dispatch_tool(ctx: &McpContext, name: &str, args: Value) -> Value {
-    match name {
-        "get_project_brief" => handle_get_project_brief(ctx),
-        "start_scan" => handle_start_scan(ctx, args).await,
-        "get_scan_status" => handle_get_scan_status(ctx, args),
-        "get_report" => handle_get_report(ctx, args),
-        "submit_feedback" => handle_submit_feedback(ctx, args).await,
-        other => wrap_tool_json(
-            json!({
-                "status": "ERROR",
-                "reason": format!("Unknown MCP tool '{other}'")
-            }),
-            true,
-        ),
-    }
-}
-
-fn handle_get_project_brief(ctx: &McpContext) -> Value {
+pub(super) fn handle_get_project_brief(ctx: &McpContext) -> Value {
     let Ok((project_root, effective)) = load_effective_for_root(ctx.root.clone()) else {
         return wrap_tool_json(json!({ "status": "ERROR", "reason": "Failed to load config" }), true);
     };
@@ -139,7 +69,7 @@ fn handle_get_project_brief(ctx: &McpContext) -> Value {
     )
 }
 
-async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
+pub(super) async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
     let args: StartScanArgs = match serde_json::from_value(raw_args) {
         Ok(a) => a,
         Err(e) => {
@@ -344,7 +274,7 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
     )
 }
 
-fn handle_get_scan_status(ctx: &McpContext, raw_args: Value) -> Value {
+pub(super) fn handle_get_scan_status(ctx: &McpContext, raw_args: Value) -> Value {
     let args: StatusArgs = match serde_json::from_value(raw_args) {
         Ok(a) => a,
         Err(e) => return wrap_tool_json(json!({ "status": "ERROR", "reason": e.to_string() }), true),
@@ -402,7 +332,7 @@ fn handle_get_scan_status(ctx: &McpContext, raw_args: Value) -> Value {
     wrap_tool_json(payload, false)
 }
 
-fn handle_get_report(ctx: &McpContext, raw_args: Value) -> Value {
+pub(super) fn handle_get_report(ctx: &McpContext, raw_args: Value) -> Value {
     let args: ReportArgs = serde_json::from_value(raw_args).unwrap_or_default();
     let Ok((project_root, effective)) = load_effective_for_root(ctx.root.clone()) else {
         return wrap_tool_json(json!({ "status": "ERROR", "reason": "Failed to load config" }), true);
@@ -471,7 +401,7 @@ struct SubmitFeedbackArgs {
     scope: Option<String>,
 }
 
-async fn handle_submit_feedback(ctx: &McpContext, raw_args: Value) -> Value {
+pub(super) async fn handle_submit_feedback(ctx: &McpContext, raw_args: Value) -> Value {
     let args: SubmitFeedbackArgs = match serde_json::from_value(raw_args) {
         Ok(a) => a,
         Err(e) => {
@@ -546,189 +476,3 @@ async fn handle_submit_feedback(ctx: &McpContext, raw_args: Value) -> Value {
     }
 }
 
-struct BackgroundScanJob {
-    job_id: String,
-    project_root: PathBuf,
-    project_id: String,
-    project_name: String,
-    actor: String,
-    target_scope: String,
-    target_path: Option<PathBuf>,
-    diff: bool,
-    focus: ScanFocus,
-    route: RoutingRole,
-    ephemeral: bool,
-    effective: EffectiveConfig,
-    brief: DistilledBrief,
-    graph: DependencyGraph,
-}
-
-fn spawn_background_scan(job: BackgroundScanJob) {
-    tokio::spawn(async move {
-        let Ok(qm) = QueueManager::open(&job.effective.db_path, job.effective.machine.queue.clone())
-        else {
-            return;
-        };
-
-        let static_target = job
-            .target_path
-            .as_ref()
-            .map(|p| if p.is_absolute() { p.clone() } else { job.project_root.join(p) })
-            .unwrap_or_else(|| job.project_root.clone());
-        let raw_static = run_enabled_scanners_async(
-            &static_target,
-            &job.effective.project.scanners,
-            &job.effective.project.graph.ignore,
-        )
-        .await
-        .all_findings();
-        let diff_hop0_set: Option<std::collections::HashSet<String>> = if job.diff {
-            Some(
-                job.graph
-                    .nodes
-                    .iter()
-                    .filter(|n| n.hop == 0)
-                    .map(|n| n.rel_path.to_ascii_lowercase())
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        let static_findings = crate::scanners::filter_static_findings(
-            &job.project_root,
-            raw_static,
-            diff_hop0_set.as_ref(),
-        );
-
-        let remote_url = job
-            .effective
-            .machine
-            .server_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        if let Some(server_url) = remote_url {
-            let token = match crate::config::machine::resolve_client_token(&job.effective.machine.server) {
-                Ok(t) => t,
-                Err(_) => {
-                    let _ = qm.mark_failed(&job.job_id, "not_logged_in_remote");
-                    return;
-                }
-            };
-            let _ = qm.mark_running_step(&job.job_id, "remote_submitted");
-            let stack_manifest = crate::core::stack::detect_stack_manifest(&job.project_root);
-            let stack_block = crate::core::stack::format_stack_block(&stack_manifest);
-            let overflow_block =
-                crate::core::graph::format_enclosing_overflow_block(&job.graph.enclosing_overflow);
-            let mut brief_content = String::new();
-            if !stack_block.is_empty() {
-                brief_content.push_str(&stack_block);
-                brief_content.push('\n');
-            }
-            if !overflow_block.is_empty() {
-                brief_content.push_str(&overflow_block);
-                brief_content.push('\n');
-            }
-            brief_content.push_str(&job.brief.content);
-
-            let remote_req = crate::server::dto::SubmitJobRequest {
-                project_id: job.project_id.clone(),
-                actor: job.actor.clone(),
-                project_name: job.project_name.clone(),
-                target_scope: job.target_scope.clone(),
-                focus: job.focus.as_str().to_string(),
-                route: Some(job.route.as_str().to_string()),
-                ephemeral: job.ephemeral,
-                brief_content,
-                brief_raw_tokens: job.brief.raw_tokens,
-                brief_tokens: job.brief.estimated_tokens,
-                graph_raw_code_tokens: job.graph.raw_code_tokens,
-                nodes: job
-                    .graph
-                    .nodes
-                    .into_iter()
-                    .map(|n| crate::server::dto::RemoteCodeNode {
-                        rel_path: n.rel_path,
-                        hop: n.hop,
-                        is_skeleton: n.is_skeleton,
-                        content: n.content,
-                        estimated_tokens: n.estimated_tokens,
-                    })
-                    .collect(),
-                static_findings,
-            };
-
-            match crate::cli::remote::submit_and_wait(
-                &server_url,
-                &token,
-                &remote_req,
-                job.effective.machine.queue.job_timeout_sec,
-                true,
-            )
-            .await
-            {
-                Ok(mut report) => {
-                    crate::core::stack::post_filter_findings(&mut report.findings, &stack_manifest);
-                    crate::core::verifier::verify_receipts(
-                        &job.project_root,
-                        &mut report.findings,
-                        &mut report.test_cases,
-                    );
-                    crate::core::orchestrator::finalize_findings(&mut report.findings);
-                    let markdown = crate::reporters::Reporter::render(
-                        &crate::reporters::markdown::MarkdownReporter,
-                        &report,
-                    );
-                    match crate::reporters::fs_guard::write_isolated_report(
-                        &job.effective.reports_dir,
-                        &job.project_root,
-                        &report,
-                        &markdown,
-                        job.ephemeral,
-                        job.effective.machine.queue.retention_days,
-                    ) {
-                        Ok(saved) => {
-                            let _ = qm.record_token_usage(&job.job_id, &report.token_stats);
-                            let saved_path = saved
-                                .as_ref()
-                                .map(|s| s.markdown_path.to_string_lossy().to_string());
-                            let _ = qm.mark_completed(&job.job_id, saved_path.as_deref());
-                        }
-                        Err(_) => {
-                            let _ = qm.mark_failed(&job.job_id, "report_write_failed");
-                        }
-                    }
-                }
-                Err(err) => {
-                    let reason = crate::cli::hints::classify_provider_error(&err);
-                    let _ = qm.mark_failed(&job.job_id, reason);
-                }
-            }
-            return;
-        }
-
-        let _ = execute_scan_job(
-            ScanJobSpec {
-                job_id: job.job_id,
-                project_id: job.project_id,
-                project_name: job.project_name,
-                actor: job.actor,
-                target_scope: job.target_scope,
-                focus: job.focus,
-                route: job.route,
-                ephemeral: job.ephemeral,
-                quiet: true,
-                brief: job.brief,
-                graph: job.graph,
-                static_findings,
-                verify_root: Some(job.project_root.clone()),
-                report_root: job.project_root,
-            },
-            &job.effective,
-            Some(&qm),
-        )
-        .await;
-    });
-}

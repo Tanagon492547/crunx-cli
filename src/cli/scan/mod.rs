@@ -1,3 +1,9 @@
+mod detached;
+mod dry_run;
+
+use detached::spawn_detached_self;
+use dry_run::print_dry_run_summary;
+
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
@@ -11,11 +17,11 @@ use crate::cli::ui::print_neofetch_summary;
 use crate::cli::{FailOnSeverity, ReportFormat, ScanFocus};
 use crate::config::load_effective_for_root;
 use crate::config::machine::resolve_client_token;
-use crate::core::distiller::{distill_state_files_with_extras, DistilledBrief};
-use crate::core::drift::{check_state_drift, DriftStatus};
+use crate::core::distiller::distill_state_files_with_extras;
+use crate::core::drift::check_state_drift;
 use crate::core::graph::{build_dependency_graph_with_budget, DependencyGraph};
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
-use crate::core::orchestrator::{focus_to_tasks, plan_micro_tasks, MicroTaskPlan};
+use crate::core::orchestrator::{focus_to_tasks, plan_micro_tasks};
 use crate::core::scan_job::{execute_scan_job, ScanJobSpec};
 use crate::core::stack::{detect_stack_manifest, format_stack_block};
 use crate::core::verifier::verify_receipts;
@@ -667,189 +673,3 @@ fn generate_ephemeral_id(project_id: &str, scope: &str) -> String {
     format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn print_dry_run_summary(
-    opts: &ScanOptions,
-    project_id: &str,
-    actor_name: &str,
-    actor_source: &str,
-    route_summary: &str,
-    brief: &DistilledBrief,
-    invariants_count: usize,
-    drift_status: &DriftStatus,
-    drift_advisory: Option<&str>,
-    graph: &DependencyGraph,
-    plan: &[MicroTaskPlan],
-    batch_count: usize,
-    batch_chunk_cap: usize,
-    budget: usize,
-    confirm_threshold: usize,
-) {
-    if opts.quiet {
-        return;
-    }
-
-    let raw_total = brief.raw_tokens + graph.raw_code_tokens;
-    let total_tokens = brief.estimated_tokens + graph.total_code_tokens;
-    let distill_saved = raw_total.saturating_sub(total_tokens);
-    let task_labels: Vec<&str> = plan.iter().map(|t| t.kind.label()).collect();
-
-    println!("{}", "CRUX Dry-Run (0 Token)".bold().cyan());
-    println!("  Project ID : {}", project_id);
-    println!("  Actor      : {} ({})", actor_name, actor_source);
-    println!("  Route      : {}", route_summary);
-    println!(
-        "  Focus      : {:?} | Format: {:?} | Ephemeral: {}",
-        opts.focus, opts.format, opts.ephemeral
-    );
-    println!(
-        "  State Brief: {} tokens ({} sources, {} redactions, {} invariants)",
-        brief.estimated_tokens,
-        brief.sources_used.len(),
-        brief.redactions_count,
-        invariants_count
-    );
-    if let Some(ref src) = graph.diff_source {
-        println!("  Diff Scope : {}", src);
-    }
-    println!(
-        "  Micro-Tasks: {} planned [{}]",
-        plan.len(),
-        task_labels.join(", ")
-    );
-    if batch_count > 1 {
-        println!(
-            "  Batches    : {} fair batch(es) (<= {} chunks/batch)",
-            batch_count, batch_chunk_cap
-        );
-    }
-
-    if let DriftStatus::Stale { .. } = drift_status {
-        if let Some(msg) = drift_advisory {
-            println!("  {} {}", "Drift (UE-05):".bold().yellow(), msg);
-        }
-    }
-
-    println!(
-        "  Files ({} total, {} skipped):",
-        graph.nodes.len(),
-        graph.skipped_files
-    );
-    for node in &graph.nodes {
-        let kind = if node.is_skeleton { "skeleton" } else { "full" };
-        println!(
-            "    [Hop {} | {:<8}] {:<45} ~{} tokens",
-            node.hop, kind, node.rel_path, node.estimated_tokens
-        );
-    }
-
-    let budget_status = if total_tokens <= budget {
-        format!(
-            "{} / {} tokens (raw {} -> saved {} via distill/skeleton, WITHIN BUDGET)",
-            total_tokens, budget, raw_total, distill_saved
-        )
-        .green()
-        .to_string()
-    } else {
-        format!(
-            "{} / {} tokens (raw {} -> saved {}, SPLIT INTO {} MICRO-TASKS)",
-            total_tokens,
-            budget,
-            raw_total,
-            distill_saved,
-            plan.len()
-        )
-        .yellow()
-        .to_string()
-    };
-    println!("  Token Est. : {}", budget_status);
-
-    if plan.len() > confirm_threshold {
-        println!(
-            "  {} Planned {} micro-tasks exceeds threshold ({}). Consider `--diff` or narrowing target.",
-            "Scope Warning (UE-03):".bold().yellow(),
-            plan.len(),
-            confirm_threshold
-        );
-    }
-}
-
-fn spawn_detached_self(
-    opts: &ScanOptions,
-    project_root: &std::path::Path,
-    effective: &crate::config::EffectiveConfig,
-) -> Result<()> {
-    use std::process::{Command, Stdio};
-
-    let exe = std::env::current_exe()?;
-    let log_dir = effective
-        .db_path
-        .parent()
-        .map(|p| p.join("logs"))
-        .unwrap_or_else(|| PathBuf::from(".crux/logs"));
-    std::fs::create_dir_all(&log_dir)?;
-    crate::fs_perm::enforce_owner_only_dir(&log_dir);
-    let log_path = log_dir.join(format!("scan-{}.log", Utc::now().format("%Y%m%d-%H%M%S")));
-    let log_file = std::fs::File::create(&log_path)?;
-    crate::fs_perm::enforce_owner_only_file(&log_path);
-    let log_err = log_file.try_clone()?;
-
-    let mut cmd = Command::new(exe);
-    cmd.arg("--root").arg(project_root);
-    if let Some(ref actor) = opts.actor {
-        cmd.arg("--actor").arg(actor);
-    }
-    if opts.quiet {
-        cmd.arg("--quiet");
-    }
-    cmd.arg("scan");
-    if let Some(ref target) = opts.target {
-        cmd.arg(target);
-    }
-    if opts.diff {
-        cmd.arg("--diff");
-    }
-    if let Some(ref base) = opts.diff_base {
-        cmd.arg("--base").arg(base);
-    }
-    cmd.arg("--focus").arg(opts.focus.as_str());
-    cmd.arg("--route").arg(opts.route.as_str());
-    cmd.arg("--format").arg(match opts.format {
-        ReportFormat::Md => "md",
-        ReportFormat::Json => "json",
-    });
-    if opts.ephemeral {
-        cmd.arg("--ephemeral");
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err));
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
-        cmd.creation_flags(0x0000_0200 | 0x0000_0008);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let child = cmd.spawn()?;
-    if opts.quiet {
-        println!("{}\t{}", child.id(), log_path.display());
-    } else {
-        println!(
-            "{} (PID {}, log: {})",
-            "[crux] Detached scan started".bold().cyan(),
-            child.id().to_string().bold().green(),
-            log_path.display()
-        );
-        println!("  View queue   : crux ps -a");
-        println!("  Follow logs  : crux logs -f");
-        println!("  Fetch report : crux report latest");
-    }
-    Ok(())
-}
