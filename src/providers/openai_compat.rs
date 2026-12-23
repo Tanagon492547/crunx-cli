@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +20,7 @@ pub struct OpenAiCompatProvider {
     api_key: Option<String>,
     num_ctx: Option<usize>,
     client: Client,
+    structured_output_supported: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -48,6 +50,7 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatReply,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +87,7 @@ struct OllamaChatResponse {
     message: Option<OllamaReply>,
     prompt_eval_count: Option<usize>,
     eval_count: Option<usize>,
+    done_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +115,7 @@ impl OpenAiCompatProvider {
             api_key,
             num_ctx: cfg.num_ctx,
             client,
+            structured_output_supported: AtomicBool::new(true),
         })
     }
 
@@ -203,26 +208,32 @@ impl OpenAiCompatProvider {
             .json()
             .await
             .context("Failed to parse Ollama /api/chat JSON response")?;
+        let truncated = parsed.done_reason.as_deref() == Some("length");
         let content = parsed.message.and_then(|m| m.content).unwrap_or_default();
         Ok(LlmResponse {
             content,
             prompt_tokens: parsed.prompt_eval_count,
             completion_tokens: parsed.eval_count,
             model: parsed.model.unwrap_or_else(|| self.model.clone()),
+            truncated,
         })
     }
 
     async fn send_openai_chat(&self, req: &LlmRequest) -> Result<LlmResponse> {
-        let structured_format = req.json_schema.as_ref().map(|schema| {
-            serde_json::json!({
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "crux_scan_result",
-                    "strict": true,
-                    "schema": schema
-                }
+        let structured_format = if self.structured_output_supported.load(Ordering::Relaxed) {
+            req.json_schema.as_ref().map(|schema| {
+                serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "crux_scan_result",
+                        "strict": true,
+                        "schema": schema
+                    }
+                })
             })
-        });
+        } else {
+            None
+        };
         match self.send_with_format(req, structured_format.clone()).await {
             Ok(resp) => Ok(resp),
             Err(err)
@@ -233,7 +244,9 @@ impl OpenAiCompatProvider {
                             .to_string()
                             .contains("Failed to parse OpenAI-compatible JSON response")) =>
             {
-                self.send_with_format(req, None).await
+                let resp = self.send_with_format(req, None).await?;
+                self.structured_output_supported.store(false, Ordering::Relaxed);
+                Ok(resp)
             }
             Err(err) => Err(err),
         }
@@ -308,10 +321,12 @@ impl OpenAiCompatProvider {
             )
         })?;
 
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
+        let first_choice = parsed.choices.into_iter().next();
+        let truncated = first_choice
+            .as_ref()
+            .and_then(|c| c.finish_reason.as_deref())
+            == Some("length");
+        let content = first_choice
             .and_then(|c| c.message.content)
             .unwrap_or_default();
 
@@ -320,6 +335,7 @@ impl OpenAiCompatProvider {
             prompt_tokens: parsed.usage.as_ref().and_then(|u| u.prompt_tokens),
             completion_tokens: parsed.usage.as_ref().and_then(|u| u.completion_tokens),
             model: parsed.model.unwrap_or_else(|| self.model.clone()),
+            truncated,
         })
     }
 }
@@ -579,5 +595,111 @@ mod tests {
         assert!(req2.contains("\"stream\":false"));
         assert!(!req2.contains("response_format"));
         assert_eq!(resp.model, "qwen/qwen4-35b-a3b");
+    }
+
+    #[tokio::test]
+    async fn detects_finish_reason_length_as_truncated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+
+            let body = r#"{"model":"qwen/qwen4-35b-a3b","choices":[{"finish_reason":"length","message":{"content":"{\"findings\":["}}],"usage":{"prompt_tokens":100,"completion_tokens":2048}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen/qwen4-35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: None,
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("psu_ai", &cfg).unwrap();
+        let resp = provider
+            .complete(&LlmRequest {
+                system_prompt: "You are CRUX.".to_string(),
+                user_prompt: "Scan code.".to_string(),
+                max_output_tokens: 2048,
+                temperature: 0.1,
+                json_schema: None,
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(resp.truncated);
+    }
+
+    #[tokio::test]
+    async fn caches_structured_output_fallback_across_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            // Chunk 1 attempt 1 (with response_format) -> empty 200 OK triggers fallback.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let n1 = s1.read(&mut buf).await.unwrap_or(0);
+            let r1_body = String::from_utf8_lossy(&buf[..n1]).to_string();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+
+            // Chunk 1 attempt 2 (without response_format) -> succeeds & caches false.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap_or(0);
+            let r2_body = String::from_utf8_lossy(&buf[..n2]).to_string();
+            let body = r#"{"model":"qwen/qwen4-35b-a3b","choices":[{"finish_reason":"stop","message":{"content":"{\"findings\":[]}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s2.write_all(reply.as_bytes()).await.unwrap();
+
+            // Chunk 2 (must send ONLY 1 request without response_format).
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let n3 = s3.read(&mut buf).await.unwrap_or(0);
+            let r3_body = String::from_utf8_lossy(&buf[..n3]).to_string();
+            s3.write_all(reply.as_bytes()).await.unwrap();
+
+            (r1_body, r2_body, r3_body)
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen/qwen4-35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: None,
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("psu_ai", &cfg).unwrap();
+        let req = LlmRequest {
+            system_prompt: "You are CRUX.".to_string(),
+            user_prompt: "Scan code.".to_string(),
+            max_output_tokens: 256,
+            temperature: 0.1,
+            json_schema: Some(serde_json::json!({"type": "object"})),
+        };
+        let resp1 = provider.complete(&req).await.unwrap();
+        let resp2 = provider.complete(&req).await.unwrap();
+        let (r1, r2, r3) = server.await.unwrap();
+        assert!(r1.contains("response_format"));
+        assert!(!r2.contains("response_format"));
+        assert!(!r3.contains("response_format"));
+        assert!(!resp1.truncated);
+        assert!(!resp2.truncated);
     }
 }

@@ -37,6 +37,7 @@ struct AnthropicMessage<'a> {
 #[derive(Deserialize)]
 struct AnthropicResponse {
     model: Option<String>,
+    stop_reason: Option<String>,
     #[serde(default)]
     content: Vec<AnthropicContentBlock>,
     usage: Option<AnthropicUsage>,
@@ -131,11 +132,13 @@ impl AnthropicProvider {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let truncated = parsed.stop_reason.as_deref() == Some("max_tokens");
         Ok(LlmResponse {
             content,
             prompt_tokens: parsed.usage.as_ref().and_then(|u| u.input_tokens),
             completion_tokens: parsed.usage.as_ref().and_then(|u| u.output_tokens),
             model: parsed.model.unwrap_or_else(|| self.model.clone()),
+            truncated,
         })
     }
 }

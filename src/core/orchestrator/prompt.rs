@@ -21,15 +21,16 @@ impl MicroTaskKind {
 
     pub(super) fn system_prompt(self) -> &'static str {
         match self {
-            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Default to {\"findings\": []} unless a concrete, exploitable flaw is directly visible in these lines. NEVER speculate about missing auth/validation that may live in enclosing layouts, middleware, callers, or backend outside this chunk. On FRONTEND_UI files, check ONLY XSS sinks (dangerouslySetInnerHTML/innerHTML), leaked secrets, unsafe redirects, or broken client logic — do NOT report missing server-side auth. Static scanners cover secrets/CVEs — report a hardcoded secret ONLY if a literal non-placeholder secret value is directly visible (never flag imports or UI role/label config maps). Full Hop 0 lines are prefixed with 'N| ' (1-based line numbers): cite exact line numbers from that prefix and NEVER include the 'N| ' prefix inside evidence.snippet. Every finding MUST quote an exact 1-line verbatim evidence.snippet from the code chunk. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
-            Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design AT MOST 5 high-value edge, negative, auth, or concurrency test cases for the target code (concise steps, short expected_result). Return ONLY compact valid JSON matching the schema.",
-            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Default to {\"findings\": []} unless a concrete allocation, N+1 query, blocking I/O, or memory leak is directly visible in these lines. Full Hop 0 lines are prefixed with 'N| ' (1-based line numbers): cite exact line numbers from that prefix and NEVER include the 'N| ' prefix inside evidence.snippet. Every finding MUST quote an exact 1-line verbatim evidence.snippet. Return ONLY compact valid JSON matching the schema with AT MOST 5 highest-impact findings (1-2 concise sentences each).",
+            Self::Security => "You are CRUX (Micro-Task: Security & Bug Audit). Default to {\"findings\": []} unless a concrete, exploitable flaw is directly visible in these lines. NEVER speculate about missing auth/validation that may live in enclosing layouts, middleware, callers, or backend outside this chunk. On FRONTEND_UI files, check ONLY XSS sinks (dangerouslySetInnerHTML/innerHTML), leaked secrets, unsafe redirects, or broken client logic — do NOT report missing server-side auth. Static scanners cover secrets/CVEs — report a hardcoded secret ONLY if a literal non-placeholder secret value is directly visible (never flag imports or UI role/label config maps). Full Hop 0 lines are prefixed with 'N| ' (1-based line numbers): cite exact line numbers from that prefix and NEVER include the 'N| ' prefix inside evidence.snippet. Every finding MUST quote an exact 1-line verbatim evidence.snippet from the code chunk. Return ONLY compact valid JSON with AT MOST 5 highest-impact findings (1-2 concise sentences each). Schema: {\"findings\":[{\"id\":\"SEC-1\",\"severity\":\"P0|P1|P2|P3\",\"source\":\"ai\",\"category\":\"security|bug|perf|pdpa\",\"file\":\"path\",\"line\":1,\"title\":\"...\",\"description\":\"...\",\"fix_suggestion\":\"...\",\"evidence\":{\"file\":\"path\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact 1 line\"}}]}",
+            Self::Test => "You are CRUX (Micro-Task: Edge & Negative Test Designer). Design AT MOST 5 high-value edge, negative, auth, or concurrency test cases for the target code (concise steps, short expected_result). Return ONLY compact valid JSON. Schema: {\"test_cases\":[{\"title\":\"...\",\"target_file\":\"path\",\"scenario_type\":\"edge|negative|auth|concurrency\",\"steps\":[\"...\"],\"expected_result\":\"...\",\"code_snippet\":null,\"evidence\":{\"file\":\"path\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact 1 line\"}}]}",
+            Self::Perf => "You are CRUX (Micro-Task: Performance & Resource Audit). Default to {\"findings\": []} unless a concrete allocation, N+1 query, blocking I/O, or memory leak is directly visible in these lines. Full Hop 0 lines are prefixed with 'N| ' (1-based line numbers): cite exact line numbers from that prefix and NEVER include the 'N| ' prefix inside evidence.snippet. Every finding MUST quote an exact 1-line verbatim evidence.snippet. Return ONLY compact valid JSON with AT MOST 5 highest-impact findings (1-2 concise sentences each). Schema: {\"findings\":[{\"id\":\"PERF-1\",\"severity\":\"P0|P1|P2|P3\",\"source\":\"ai\",\"category\":\"perf\",\"file\":\"path\",\"line\":1,\"title\":\"...\",\"description\":\"...\",\"fix_suggestion\":\"...\",\"evidence\":{\"file\":\"path\",\"line_start\":1,\"line_end\":1,\"snippet\":\"exact 1 line\"}}]}",
         }
     }
 
     pub fn json_schema(self) -> serde_json::Value {
         let evidence_schema = serde_json::json!({
             "type": ["object", "null"],
+            "additionalProperties": false,
             "properties": {
                 "file": { "type": "string" },
                 "line_start": { "type": ["integer", "null"] },
@@ -42,12 +43,14 @@ impl MicroTaskKind {
         match self {
             Self::Security | Self::Perf => serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "findings": {
                         "type": "array",
                         "maxItems": 5,
                         "items": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
                                 "id": { "type": "string" },
                                 "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
@@ -68,12 +71,14 @@ impl MicroTaskKind {
             }),
             Self::Test => serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "test_cases": {
                         "type": "array",
                         "maxItems": 5,
                         "items": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
                                 "title": { "type": "string" },
                                 "target_file": { "type": "string" },

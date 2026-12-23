@@ -38,6 +38,7 @@ pub struct LlmResponse {
     pub prompt_tokens: Option<usize>,
     pub completion_tokens: Option<usize>,
     pub model: String,
+    pub truncated: bool,
 }
 
 /// Trait-First Extensibility:

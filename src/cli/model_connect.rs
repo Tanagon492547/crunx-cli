@@ -244,13 +244,22 @@ fn apply_connect_config(
         ConnectRole::Summarize => cfg.routing.summarize = spec.provider_name.clone(),
     }
 
+    let is_cloud_connect = spec.env_var.is_some();
     if let Some(ctx) = context_override {
         cfg.budget.default_context_tokens = ctx.max(2048);
-    } else if matches!(role, ConnectRole::All | ConnectRole::Scan)
-        && cfg.budget.default_context_tokens <= 8192
-        && spec.env_var.is_some()
-    {
-        cfg.budget.default_context_tokens = 16_384;
+        if matches!(role, ConnectRole::All | ConnectRole::Scan)
+            && is_cloud_connect
+            && cfg.budget.max_output_tokens < 8192
+        {
+            cfg.budget.max_output_tokens = 8192;
+        }
+    } else if matches!(role, ConnectRole::All | ConnectRole::Scan) && is_cloud_connect {
+        if cfg.budget.default_context_tokens <= 8192 {
+            cfg.budget.default_context_tokens = 16_384;
+        }
+        if cfg.budget.max_output_tokens < 8192 {
+            cfg.budget.max_output_tokens = 8192;
+        }
     }
 }
 
@@ -399,6 +408,7 @@ mod tests {
         apply_connect_config(&mut cfg, &spec, ConnectRole::All, None);
         assert_eq!(cfg.routing.scan, "ai_psu_blue");
         assert_eq!(cfg.budget.default_context_tokens, 16_384);
+        assert_eq!(cfg.budget.max_output_tokens, 8192);
         assert!(cfg.providers["ai_psu_blue"].api_key.is_none());
 
         let env = apply_disconnect_config(&mut cfg, "ai_psu_blue").unwrap();

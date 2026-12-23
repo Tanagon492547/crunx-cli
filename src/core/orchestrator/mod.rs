@@ -21,7 +21,8 @@ use crate::core::invariants::{
 use crate::providers::{LlmProvider, LlmRequest};
 use crate::queue::QueueManager;
 use crate::reporters::model::{
-    parse_llm_scan_payload, Finding, FindingCategory, FindingSource, LlmScanPayload, TestCase,
+    parse_llm_scan_payload_for_task, Finding, FindingCategory, FindingSource, LlmScanPayload,
+    ScanTaskExpectation, TestCase,
 };
 use prompt::{build_micro_task_prompt, format_static_summary};
 
@@ -64,6 +65,7 @@ pub struct OrchestratorOutput {
     pub micro_tasks_executed: usize,
     pub resumed_from_checkpoints: usize,
     pub invariants_count: usize,
+    pub truncated_chunks: usize,
 }
 
 pub fn focus_to_tasks(focus: ScanFocus) -> Vec<MicroTaskKind> {
@@ -183,6 +185,7 @@ pub async fn run_hybrid_scan(
     let mut total_completion_tokens = 0usize;
     let mut executed = 0usize;
     let mut resumed = 0usize;
+    let mut truncated_chunks = 0usize;
     let mut resolved_model = provider.model().to_string();
 
     for task in &plan {
@@ -296,7 +299,39 @@ pub async fn run_hybrid_scan(
         total_prompt_tokens += resp.prompt_tokens.unwrap_or(task.estimated_tokens);
         total_completion_tokens += resp.completion_tokens.unwrap_or(0);
 
-        let parsed = parse_llm_scan_payload(&resp.content, default_file);
+        if resp.truncated {
+            truncated_chunks += 1;
+            if let Some(cb) = input.on_progress {
+                cb(&format!(
+                    "Warning: chunk {}/{} [{}] hit max_output_tokens ({}) — output was truncated! Raise [budget].max_output_tokens in ~/.crux/config.toml (e.g. 8192) or narrow target scope.",
+                    task.chunk_index + 1,
+                    plan.len(),
+                    task.kind.label(),
+                    input.max_output_tokens
+                ));
+            }
+        }
+
+        let expectation = match task.kind {
+            MicroTaskKind::Security => ScanTaskExpectation::Findings(FindingCategory::Security),
+            MicroTaskKind::Perf => ScanTaskExpectation::Findings(FindingCategory::Perf),
+            MicroTaskKind::Test => ScanTaskExpectation::TestCases,
+        };
+        let parsed = parse_llm_scan_payload_for_task(&resp.content, default_file, expectation);
+        if resp.truncated
+            && parsed.findings.is_empty()
+            && parsed.test_cases.is_empty()
+            && !resp.content.trim().is_empty()
+        {
+            if let Some(cb) = input.on_progress {
+                cb(&format!(
+                    "Warning: chunk {}/{} [{}] truncated before any complete JSON item could be salvaged — skipped bogus AI-RAW-01 fallback.",
+                    task.chunk_index + 1,
+                    plan.len(),
+                    task.kind.label()
+                ));
+            }
+        }
         if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
             let serialized = serde_json::to_string(&parsed)?;
             let step = format!(
@@ -348,6 +383,7 @@ pub async fn run_hybrid_scan(
         micro_tasks_executed: executed,
         resumed_from_checkpoints: resumed,
         invariants_count: invariants.len(),
+        truncated_chunks,
     })
 }
 

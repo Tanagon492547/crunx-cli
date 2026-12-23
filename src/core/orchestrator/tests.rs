@@ -60,6 +60,7 @@ impl LlmProvider for CountingMockProvider {
                 prompt_tokens: Some(400),
                 completion_tokens: Some(80),
                 model: "mock-local:7b".to_string(),
+                truncated: false,
             })
         })
     }
@@ -315,6 +316,7 @@ impl LlmProvider for FlakyChunkProvider {
                     prompt_tokens: Some(100),
                     completion_tokens: Some(25),
                     model: "mock-flaky:7b".to_string(),
+                    truncated: false,
                 })
             } else {
                 Err(anyhow::anyhow!("request timed out after 600s"))

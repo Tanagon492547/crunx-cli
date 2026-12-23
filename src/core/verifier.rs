@@ -99,7 +99,7 @@ pub fn redact_finding_secrets(findings: &mut [Finding], custom_patterns: &[Strin
         .or_else(|_| crate::core::redactor::Redactor::new(&[]))
         .ok();
     let assign_re = regex::Regex::new(
-        r#"(?i)((?:secret|token|password|passwd|api[_-]?key|private[_-]?key)[^\n"'`]{0,36}(?:[:=]|(?:\|\||\?\?))\s*['"`])([^'"`\n]{4,})(['"`])"#,
+        r#"(?i)((?:secret|token|password|passwd|api[_-]?key|private[_-]?key)[^\n"'`\\]{0,36}(?:\\?"\s*)?(?:[:=]|(?:\|\||\?\?))\s*(?:\\"|['"`]))((?:\\[^"]|[^'"`\n\\]){4,})((?:\\"|['"`]))"#,
     )
     .ok();
 
@@ -401,5 +401,23 @@ mod tests {
             .unwrap();
         assert!(!redacted_snip.contains(&dummy_val));
         assert!(redacted_snip.contains("[REDACTED:SECRET]"));
+    }
+
+    #[test]
+    fn redacts_json_escaped_secret_literals() {
+        let dummy_val = format!("demo-seed-{}", "escaped-value-4321");
+        let mut finding = make_finding("src/app/api/seed/route.ts", Some(75), None);
+        finding.title = "Hardcoded fallback seed secret".to_string();
+        finding.description = format!(
+            "{{\"headers\":{{\"x-seed-secret\":\\\"{dummy_val}\\\"}},\"fallback\":\"process.env.ADMIN_SEED_SECRET || \\\"{dummy_val}\\\"\"}}"
+        );
+        let mut findings = vec![finding];
+        redact_finding_secrets(&mut findings, &[]);
+        assert!(
+            !findings[0].description.contains(&dummy_val),
+            "escaped secret leaked: {}",
+            findings[0].description
+        );
+        assert!(findings[0].description.contains("[REDACTED:SECRET]"));
     }
 }

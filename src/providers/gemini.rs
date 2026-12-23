@@ -54,8 +54,10 @@ struct GeminiResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiCandidate {
     content: Option<GeminiReplyContent>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,11 +154,12 @@ impl GeminiProvider {
             .await
             .context("Failed to parse Gemini JSON response")?;
 
-        let content = parsed
-            .candidates
-            .unwrap_or_default()
-            .into_iter()
-            .next()
+        let first_candidate = parsed.candidates.unwrap_or_default().into_iter().next();
+        let truncated = first_candidate
+            .as_ref()
+            .and_then(|c| c.finish_reason.as_deref())
+            == Some("MAX_TOKENS");
+        let content = first_candidate
             .and_then(|c| c.content)
             .map(|c| {
                 c.parts
@@ -175,6 +178,7 @@ impl GeminiProvider {
                 .as_ref()
                 .and_then(|u| u.candidates_token_count),
             model: parsed.model_version.unwrap_or_else(|| self.model.clone()),
+            truncated,
         })
     }
 }

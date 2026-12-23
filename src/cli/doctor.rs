@@ -185,6 +185,9 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
     // 3b. Smart Routing validation
     checks.push(check_routing(&effective.machine));
 
+    // 3b-ii. Token Budget sanity validation (default_context_tokens & max_output_tokens)
+    checks.push(check_budget(&effective.machine, remote_url.is_some()));
+
     // 3c. Host Ollama Context Window Info
     if remote_url.is_none() {
         let num_ctx = effective
@@ -482,6 +485,96 @@ fn check_routing(machine: &crate::config::machine::MachineConfig) -> CheckItem {
     }
 }
 
+fn is_reasoning_model_name(model_lower: &str) -> bool {
+    [
+        "qwen3",
+        "qwen4",
+        "r1",
+        "thinking",
+        "gemini-2.5",
+        "o1",
+        "o3",
+        "o4",
+        "reasoner",
+    ]
+    .iter()
+    .any(|kw| model_lower.contains(kw))
+}
+
+fn check_budget(cfg: &crate::config::machine::MachineConfig, remote_active: bool) -> CheckItem {
+    let ctx = cfg.budget.default_context_tokens;
+    let out = cfg.budget.max_output_tokens;
+    let route = resolve_route(cfg, RoutingRole::Scan).ok();
+    let is_cloud = route.as_ref().is_some_and(|r| r.is_cloud);
+    let model_name = route
+        .as_ref()
+        .map(|r| r.config.model.as_str())
+        .unwrap_or("unknown");
+    let model_lower = model_name.to_ascii_lowercase();
+    let is_reasoning = is_reasoning_model_name(&model_lower);
+    let ollama_num_ctx = route
+        .as_ref()
+        .and_then(|r| r.config.num_ctx)
+        .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
+
+    let mut warnings = Vec::new();
+    if ctx < 2048 {
+        warnings.push(format!(
+            "default_context_tokens ({ctx}) is too low — code chunks will lose context (recommend >= 6144 Local / 16384-32768 Cloud)"
+        ));
+    }
+    if !is_cloud && !remote_active && ctx > ollama_num_ctx {
+        warnings.push(format!(
+            "default_context_tokens ({ctx}) exceeds Ollama num_ctx ({ollama_num_ctx}) — Ollama will silently truncate prompts; lower default_context_tokens or raise num_ctx"
+        ));
+    }
+    if ctx > 65_536 {
+        warnings.push(format!(
+            "default_context_tokens ({ctx}) is very high — risk of hitting model context limit or timeouts (recommend 16384-32768)"
+        ));
+    }
+    if out < 1024 {
+        warnings.push(format!(
+            "max_output_tokens ({out}) is too low — JSON responses will truncate mid-output (recommend 2048-8192)"
+        ));
+    } else if out < 4096 && (is_cloud || is_reasoning) {
+        warnings.push(format!(
+            "max_output_tokens ({out}) may be too low for Cloud/reasoning model '{model_name}' (reasoning tokens count toward output; recommend 8192)"
+        ));
+    }
+    if out > 32_768 {
+        warnings.push(format!(
+            "max_output_tokens ({out}) is very high — many providers cap output at 8192-16384"
+        ));
+    }
+    if !is_cloud && !remote_active && out >= ctx {
+        warnings.push(format!(
+            "max_output_tokens ({out}) >= default_context_tokens ({ctx}) on local model"
+        ));
+    }
+
+    if warnings.is_empty() {
+        let mode = if is_cloud {
+            "Cloud"
+        } else if remote_active {
+            "Remote"
+        } else {
+            "Local"
+        };
+        CheckItem {
+            category: "Budget",
+            level: Level::Pass,
+            detail: format!("default_context_tokens={ctx}, max_output_tokens={out} (OK for {mode})"),
+        }
+    } else {
+        CheckItem {
+            category: "Budget",
+            level: Level::Warn,
+            detail: warnings.join("; "),
+        }
+    }
+}
+
 fn verify_dir_writable(dir: &Path) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
@@ -512,5 +605,50 @@ fn print_report(checks: &[CheckItem], quiet: bool) {
             };
             println!("  [{}] {:<16} {}", badge, item.category, item.detail);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::machine::MachineConfig;
+
+    #[test]
+    fn budget_check_warns_on_misconfigured_context_and_output_tokens() {
+        let mut cfg = MachineConfig::default();
+        cfg.budget.default_context_tokens = 6144;
+        cfg.budget.max_output_tokens = 2048;
+        let ok = check_budget(&cfg, false);
+        assert_eq!(ok.level, Level::Pass);
+
+        // Local default_context_tokens > Ollama num_ctx (8192)
+        cfg.budget.default_context_tokens = 16_384;
+        let exceeds_ctx = check_budget(&cfg, false);
+        assert_eq!(exceeds_ctx.level, Level::Warn);
+        assert!(exceeds_ctx.detail.contains("exceeds Ollama num_ctx"));
+
+        // Too-low context
+        cfg.budget.default_context_tokens = 1024;
+        cfg.budget.max_output_tokens = 512;
+        let too_low = check_budget(&cfg, false);
+        assert_eq!(too_low.level, Level::Warn);
+        assert!(too_low.detail.contains("default_context_tokens (1024) is too low"));
+        assert!(too_low.detail.contains("max_output_tokens (512) is too low"));
+
+        // Too-high max_output_tokens and reasoning model with low output budget
+        cfg.budget.default_context_tokens = 32_768;
+        cfg.budget.max_output_tokens = 65_536;
+        cfg.providers.get_mut("local_main").unwrap().num_ctx = Some(65_536);
+        let too_high = check_budget(&cfg, false);
+        assert_eq!(too_high.level, Level::Warn);
+        assert!(too_high.detail.contains("max_output_tokens (65536) is very high"));
+
+        // Cloud/reasoning model with < 4096 max_output_tokens
+        cfg.providers.get_mut("local_main").unwrap().model = "qwen/qwen4-35b-a3b".to_string();
+        cfg.providers.get_mut("local_main").unwrap().api_key_env = Some("TEST_KEY".to_string());
+        cfg.budget.max_output_tokens = 2048;
+        let reasoning_low = check_budget(&cfg, false);
+        assert_eq!(reasoning_low.level, Level::Warn);
+        assert!(reasoning_low.detail.contains("reasoning tokens count toward output"));
     }
 }

@@ -1,7 +1,47 @@
+fn is_max_output_tokens_error(lower: &str) -> bool {
+    if lower.contains("max_output_tokens_exceeded") {
+        return true;
+    }
+    let mentions_output_limit = lower.contains("max_tokens")
+        || lower.contains("max_output_tokens")
+        || lower.contains("max_completion_tokens")
+        || lower.contains("output token");
+    let mentions_violation = lower.contains("exceed")
+        || lower.contains("limit")
+        || lower.contains("maximum")
+        || lower.contains("too large")
+        || lower.contains("invalid")
+        || lower.contains("must be")
+        || lower.contains("range")
+        || lower.contains("greater than")
+        || lower.contains("at most")
+        || lower.contains("cannot be");
+    mentions_output_limit && mentions_violation
+}
+
+fn is_context_length_error(lower: &str) -> bool {
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context window")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("exceeds the model")
+        || lower.contains("reduce the length")
+        || (lower.contains("input token")
+            && (lower.contains("limit")
+                || lower.contains("exceed")
+                || lower.contains("maximum")
+                || lower.contains("too")))
+}
+
 /// Shared actionable recovery hints (Reuse >= 2: `main.rs` CLI and `mcp/tools.rs`).
 pub fn recovery_hint(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("not logged in")
+    if is_max_output_tokens_error(&lower) {
+        "Requested [budget].max_output_tokens exceeds this model's output limit. Lower `max_output_tokens` in ~/.crux/config.toml (e.g. 4096 or 8192)."
+    } else if is_context_length_error(&lower) {
+        "Prompt exceeded the model's context window. Lower `[budget].default_context_tokens` in ~/.crux/config.toml (e.g. 8192 or 16384), or narrow your target path."
+    } else if lower.contains("not logged in")
         || lower.contains("expired")
         || lower.contains("401")
         || lower.contains("not_logged_in_remote")
@@ -37,7 +77,11 @@ pub fn recovery_hint(msg: &str) -> &'static str {
 /// Classifies provider errors into concise, user-friendly status tags.
 pub fn classify_provider_error(err: &anyhow::Error) -> &'static str {
     let lower = format!("{err:#}").to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
+    if is_max_output_tokens_error(&lower) {
+        "max_output_tokens_exceeded"
+    } else if is_context_length_error(&lower) {
+        "context_length_exceeded"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
         "provider_timeout"
     } else if lower.contains("connect")
         || lower.contains("connection refused")
@@ -47,5 +91,25 @@ pub fn classify_provider_error(err: &anyhow::Error) -> &'static str {
         "provider_unreachable"
     } else {
         "provider_error"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_and_hints_context_and_output_token_errors() {
+        let out_err = anyhow::anyhow!(
+            "Provider returned HTTP 400: max_tokens (65536) exceeds the maximum allowed limit of 16384"
+        );
+        assert_eq!(classify_provider_error(&out_err), "max_output_tokens_exceeded");
+        assert!(recovery_hint(&format!("{out_err}")).contains("max_output_tokens"));
+
+        let ctx_err = anyhow::anyhow!(
+            "Provider returned HTTP 400: This model's maximum context length is 32768 tokens (context_length_exceeded)"
+        );
+        assert_eq!(classify_provider_error(&ctx_err), "context_length_exceeded");
+        assert!(recovery_hint(&format!("{ctx_err}")).contains("default_context_tokens"));
     }
 }
