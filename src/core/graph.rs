@@ -634,7 +634,7 @@ fn filter_diff_candidates(
     files
 }
 
-fn is_ignored_by_patterns(abs_path: &Path, canonical_root: &Path, patterns: &[String]) -> bool {
+pub fn is_ignored_by_patterns(abs_path: &Path, canonical_root: &Path, patterns: &[String]) -> bool {
     let rel = abs_path
         .strip_prefix(canonical_root)
         .unwrap_or(abs_path)
@@ -648,8 +648,12 @@ fn is_ignored_by_patterns(abs_path: &Path, canonical_root: &Path, patterns: &[St
         }
         if let Some(ext) = cleaned.strip_prefix('*') {
             rel.ends_with(ext)
+        } else if let Some(prefix) = cleaned.strip_suffix('*') {
+            rel.starts_with(prefix) || rel.contains(&format!("/{prefix}"))
         } else {
-            rel == cleaned || rel.starts_with(&format!("{cleaned}/")) || rel.contains(&format!("/{cleaned}/"))
+            rel == cleaned
+                || rel.starts_with(&format!("{cleaned}/"))
+                || rel.contains(&format!("/{cleaned}/"))
         }
     })
 }

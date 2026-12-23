@@ -174,6 +174,14 @@ pub enum Commands {
         /// Submit scan in background and return immediately (Docker-style `-d`)
         #[arg(short = 'd', long)]
         detach: bool,
+
+        /// Run 0-token static & CVE scanners only (fast sweep, no LLM / Ollama needed)
+        #[arg(long)]
+        static_only: bool,
+
+        /// Extra spec/plan/flow markdown file(s) to include in context (repeatable, UE-02 bounded)
+        #[arg(long = "spec", value_name = "PATH")]
+        spec: Vec<PathBuf>,
     },
 
     /// Check progress of a specific job or the current project's latest job (alias: `logs`)
@@ -348,6 +356,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             ephemeral,
             fail_on,
             detach,
+            static_only,
+            spec,
         } => {
             let resolved_route = if deep { RoutingRole::DeepAudit } else { route };
             scan::execute(scan::ScanOptions {
@@ -361,6 +371,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                 ephemeral,
                 fail_on,
                 detach,
+                static_only,
+                spec_files: spec,
                 quiet: cli.quiet,
                 actor: cli.actor,
                 root: cli.root,
@@ -471,6 +483,8 @@ mod tests {
             &["crux", "scan", "src", "--diff", "--dry-run", "--focus", "security", "--ephemeral"],
             &["crux", "scan", "--diff", "-d"],
             &["crux", "scan", "--diff", "--detach"],
+            &["crux", "scan", "--static-only"],
+            &["crux", "scan", "--diff", "--focus", "test", "--spec", "docs/plan.md", "--spec", "docs/flow.md"],
             &["crux", "status", "job-123"],
             &["crux", "status", "-f", "job-123"],
             &["crux", "logs", "-f"],

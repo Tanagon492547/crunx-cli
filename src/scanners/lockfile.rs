@@ -55,6 +55,11 @@ struct OsvBatchResultItem {
 
 /// Discovers and parses supported lockfiles inside `target` (respects `.gitignore`, max 200 deps).
 pub fn collect_lockfile_deps(target: &Path) -> Vec<LockfileDep> {
+    collect_lockfile_deps_with_ignore(target, &[])
+}
+
+/// Discovers lockfiles while honoring `[graph].ignore` patterns (e.g. `demo-*/**`).
+pub fn collect_lockfile_deps_with_ignore(target: &Path, ignore_patterns: &[String]) -> Vec<LockfileDep> {
     let root = if target.is_file() {
         target.parent().unwrap_or(target)
     } else {
@@ -74,6 +79,11 @@ pub fn collect_lockfile_deps(target: &Path) -> Vec<LockfileDep> {
         }
         let path = entry.path();
         if !path.is_file() {
+            continue;
+        }
+        if !ignore_patterns.is_empty()
+            && crate::core::graph::is_ignored_by_patterns(path, root, ignore_patterns)
+        {
             continue;
         }
         let file_name = path
@@ -373,5 +383,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             Some("CVE-2025-0001")
         );
         assert!(findings[0].evidence.as_ref().unwrap().verified);
+    }
+
+    #[test]
+    fn respects_graph_ignore_patterns_for_demo_lockfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let demo = dir.path().join("demo-verifiable-document-issuer");
+        let prod = dir.path().join("backend");
+        fs::create_dir_all(&demo).unwrap();
+        fs::create_dir_all(&prod).unwrap();
+        fs::write(
+            demo.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/old-vuln":{"version":"1.0.0"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            prod.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/real-pkg":{"version":"2.0.0"}}}"#,
+        )
+        .unwrap();
+
+        let deps = collect_lockfile_deps_with_ignore(dir.path(), &["demo-*/**".to_string()]);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "real-pkg");
     }
 }

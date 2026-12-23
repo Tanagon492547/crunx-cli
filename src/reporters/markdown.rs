@@ -39,7 +39,7 @@ impl Reporter for MarkdownReporter {
 
         out.push_str("## Summary\n\n");
         out.push_str(&format!(
-            "| P0 Critical | P1 High | P2 Medium | P3 Low | Test Cases |\n| :---: | :---: | :---: | :---: | :---: |\n| {} | {} | {} | {} | {} |\n\n",
+            "| P0 Critical | P1 High | P2 Medium | P3 Low | Test Cases |\n| :---: | :---: | :---: | :---: | :---: |\n| {} | {} | {} | {} | {} |\n\n_Confidence Guide: Baseline pre-check only — verify `Static` & verified `P0–P2` findings against real code before fixing; treat `[UNVERIFIED]` or local-model `P3` items as low-confidence hints._\n\n",
             p0, p1, p2, p3, report.test_cases.len()
         ));
 

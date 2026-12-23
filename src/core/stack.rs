@@ -18,14 +18,33 @@ pub struct StackManifest {
 pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
     let mut m = StackManifest::default();
     let mut pkg_paths = vec![project_root.join("package.json")];
-    for fixed in ["frontend/package.json", "backend/package.json", "web/package.json", "api/package.json"] {
-        pkg_paths.push(project_root.join(fixed));
+    let mut seen_paths = std::collections::HashSet::new();
+    seen_paths.insert(project_root.join("package.json"));
+
+    // Scan ALL 1-level subdirectories (e.g. `blockcert-backend/package.json`, `frontend/`, `apps/`)
+    if let Ok(entries) = fs::read_dir(project_root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with('.')
+                || matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | "vendor")
+            {
+                continue;
+            }
+            let p = dir.join("package.json");
+            if p.is_file() && seen_paths.insert(p.clone()) {
+                pkg_paths.push(p);
+            }
+        }
     }
     for container in ["apps", "packages"] {
         if let Ok(entries) = fs::read_dir(project_root.join(container)) {
             for entry in entries.flatten() {
                 let p = entry.path().join("package.json");
-                if p.is_file() {
+                if p.is_file() && seen_paths.insert(p.clone()) {
                     pkg_paths.push(p);
                 }
             }
@@ -199,18 +218,19 @@ pub fn post_filter_findings(findings: &mut Vec<Finding>, manifest: &StackManifes
             continue;
         }
 
-        if manifest.has_prisma
+        // 3. Suppress typed Prisma ORM calls mislabeled as SQL Injection (flag only raw unsafe SQL).
+        if (manifest.has_prisma || snippet_lower.contains("prisma."))
             && (text.contains("sql injection") || text.contains("sqli"))
             && !text.contains("queryrawunsafe")
             && !text.contains("executerawunsafe")
             && !snippet_lower.contains("$queryrawunsafe")
             && !snippet_lower.contains("$executerawunsafe")
             && !text.contains("raw sql")
-            && f.severity < Severity::P3
+            && (has_prisma_typed_method(&snippet_lower)
+                || (manifest.has_prisma && !has_raw_sql_keyword(&snippet_lower)))
         {
-            f.severity = Severity::P3;
-            f.description
-                .push_str(" [Auto-downgraded: Prisma typed queries are parameterized]");
+            suppressed += 1;
+            continue;
         }
 
         if manifest.is_markdown_only_output
@@ -285,6 +305,25 @@ fn has_raw_sql_keyword(snippet_lower: &str) -> bool {
     .any(|k| snippet_lower.contains(k))
 }
 
+fn has_prisma_typed_method(snippet_lower: &str) -> bool {
+    [
+        ".findunique",
+        ".findfirst",
+        ".findmany",
+        ".upsert(",
+        ".create(",
+        ".createmany(",
+        ".update(",
+        ".updatemany(",
+        ".delete(",
+        ".deletemany(",
+        ".count(",
+        ".aggregate(",
+    ]
+    .iter()
+    .any(|k| snippet_lower.contains(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,10 +386,48 @@ mod tests {
             },
         ];
 
-        post_filter_findings(&mut findings, &manifest);
-        assert_eq!(findings[0].severity, Severity::P3);
-        assert!(findings[0].description.contains("Auto-downgraded"));
-        assert_eq!(findings[1].severity, Severity::P1);
+        let suppressed = post_filter_findings(&mut findings, &manifest);
+        assert_eq!(suppressed, 1);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "SEC-02");
+        assert_eq!(findings[0].severity, Severity::P1);
+    }
+
+    #[test]
+    fn detects_custom_monorepo_folder_prisma_and_suppresses_upsert_sqli() {
+        let dir = tempdir().unwrap();
+        let backend = dir.path().join("blockcert-backend");
+        fs::create_dir_all(&backend).unwrap();
+        fs::write(
+            backend.join("package.json"),
+            r#"{"dependencies":{"@prisma/client":"^5.0.0"}}"#,
+        )
+        .unwrap();
+        let manifest = detect_stack_manifest(dir.path());
+        assert!(manifest.has_prisma);
+
+        let mut findings = vec![Finding {
+            id: "SEC-006".to_string(),
+            severity: Severity::P1,
+            source: FindingSource::Ai,
+            category: FindingCategory::Security,
+            file: "blockcert-backend/src/user.service.ts".to_string(),
+            line: Some(42),
+            title: "SQL Injection".to_string(),
+            description: "User input passed to upsert".to_string(),
+            fix_suggestion: "Parameterize query".to_string(),
+            evidence: Some(Evidence {
+                file: "blockcert-backend/src/user.service.ts".to_string(),
+                line_start: Some(42),
+                line_end: Some(42),
+                snippet: Some("prisma.user.upsert({ where: { id }, create: data, update: data })".to_string()),
+                rule_id: None,
+                verified: true,
+            }),
+        }];
+        let suppressed = post_filter_findings(&mut findings, &manifest);
+        assert_eq!(suppressed, 1);
+        assert!(findings.is_empty());
     }
 
     #[test]

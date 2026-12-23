@@ -110,7 +110,11 @@ pub fn run_enabled_scanners(target: &Path, enabled: &[String]) -> StaticScanBatc
 /// Hybrid 0-Token scanner runner:
 /// Runs local CLI scanners first; if `osv` is enabled, `osv-scanner` is missing,
 /// and offline mode is not requested, falls back to built-in lockfile + OSV.dev batch API.
-pub async fn run_enabled_scanners_async(target: &Path, cfg: &ScannersSection) -> StaticScanBatch {
+pub async fn run_enabled_scanners_async(
+    target: &Path,
+    cfg: &ScannersSection,
+    ignore_patterns: &[String],
+) -> StaticScanBatch {
     let mut batch = run_enabled_scanners(target, &cfg.enabled);
     let offline_env = std::env::var("CRUX_OFFLINE")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -127,7 +131,7 @@ pub async fn run_enabled_scanners_async(target: &Path, cfg: &ScannersSection) ->
         return batch;
     };
 
-    let deps = lockfile::collect_lockfile_deps(target);
+    let deps = lockfile::collect_lockfile_deps_with_ignore(target, ignore_patterns);
     if deps.is_empty() {
         batch.results[idx].note = Some("no supported lockfiles found".to_string());
         return batch;

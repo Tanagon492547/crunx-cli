@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::cli::ScanFocus;
 use crate::config::{load_effective_for_root, EffectiveConfig};
-use crate::core::distiller::{distill_state_files, DistilledBrief};
+use crate::core::distiller::{distill_state_files, distill_state_files_with_extras, DistilledBrief};
 use crate::core::drift::check_state_drift;
 use crate::core::graph::DependencyGraph;
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
@@ -49,6 +49,8 @@ struct StartScanArgs {
     diff: bool,
     #[serde(default)]
     base: Option<String>,
+    #[serde(default)]
+    spec_files: Vec<String>,
     #[serde(default)]
     focus: Option<String>,
     #[serde(default)]
@@ -162,12 +164,19 @@ async fn handle_start_scan(ctx: &McpContext, raw_args: Value) -> Value {
     if let Err(err_json) = validate_target_within_root(&project_root, args.target.as_deref()) {
         return wrap_tool_json(err_json, true);
     }
+    let mut extra_specs = Vec::with_capacity(args.spec_files.len());
+    for s in &args.spec_files {
+        if let Err(err_json) = validate_target_within_root(&project_root, Some(s.as_str())) {
+            return wrap_tool_json(err_json, true);
+        }
+        extra_specs.push(PathBuf::from(s));
+    }
 
     let focus = ScanFocus::parse_lenient(args.focus.as_deref());
     let route = RoutingRole::parse_lenient(args.route.as_deref());
     let project_id = compute_project_id(&project_root);
     let actor = resolve_actor(ctx.actor.as_deref(), &project_root, &effective.project);
-    let brief = match distill_state_files(&project_root, &effective.project) {
+    let brief = match distill_state_files_with_extras(&project_root, &effective.project, &extra_specs) {
         Ok(b) => b,
         Err(e) => return wrap_tool_json(json!({ "status": "ERROR", "reason": e.to_string() }), true),
     };
@@ -566,10 +575,13 @@ fn spawn_background_scan(job: BackgroundScanJob) {
             .as_ref()
             .map(|p| if p.is_absolute() { p.clone() } else { job.project_root.join(p) })
             .unwrap_or_else(|| job.project_root.clone());
-        let raw_static =
-            run_enabled_scanners_async(&static_target, &job.effective.project.scanners)
-                .await
-                .all_findings();
+        let raw_static = run_enabled_scanners_async(
+            &static_target,
+            &job.effective.project.scanners,
+            &job.effective.project.graph.ignore,
+        )
+        .await
+        .all_findings();
         let diff_hop0_set: Option<std::collections::HashSet<String>> = if job.diff {
             Some(
                 job.graph

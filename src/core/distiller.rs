@@ -1,7 +1,7 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 
 use crate::config::project::ProjectConfig;
 use crate::core::estimate_tokens;
@@ -31,29 +31,86 @@ pub fn distill_state_files(
     project_root: &Path,
     project_cfg: &ProjectConfig,
 ) -> Result<DistilledBrief> {
+    distill_state_files_with_extras(project_root, project_cfg, &[])
+}
+
+/// Extends `distill_state_files` with explicit `--spec` / `spec_files` documents (`UE-02` bounded)
+/// and falls back to `AGENTS.md` / `README.md` when no default state docs exist.
+pub fn distill_state_files_with_extras(
+    project_root: &Path,
+    project_cfg: &ProjectConfig,
+    extra_specs: &[PathBuf],
+) -> Result<DistilledBrief> {
+    let canonical_root = fs::canonicalize(project_root)
+        .with_context(|| format!("Invalid project root: {}", project_root.display()))?;
     let redactor = Redactor::new(&project_cfg.scanners.redact_patterns)?;
     let mut combined = String::new();
     let mut raw_tokens = 0usize;
     let mut sources_used = Vec::new();
+    let mut seen_labels = std::collections::HashSet::new();
 
     for rel in &project_cfg.project.state_files {
-        let full_path = project_root.join(rel);
+        let full_path = canonical_root.join(rel);
         let Ok(raw) = fs::read_to_string(&full_path) else {
             continue;
         };
-        if raw.trim().is_empty() {
-            continue;
-        }
+        append_doc(
+            &mut combined,
+            &mut raw_tokens,
+            &mut sources_used,
+            &mut seen_labels,
+            rel.clone(),
+            &raw,
+        );
+    }
 
-        sources_used.push(rel.clone());
-        raw_tokens += estimate_tokens(&raw);
-        let pruned = prune_historical_sections(&raw);
-        if !combined.is_empty() {
-            combined.push_str("\n---\n");
+    for spec in extra_specs {
+        let candidate = if spec.is_absolute() {
+            spec.clone()
+        } else {
+            canonical_root.join(spec)
+        };
+        let canon = fs::canonicalize(&candidate)
+            .with_context(|| format!("Spec file not found: {}", spec.display()))?;
+        if !canon.starts_with(&canonical_root) || !canon.is_file() {
+            bail!(
+                "ACCESS_DENIED (UE-02): --spec '{}' is outside project root or not a file.",
+                spec.display()
+            );
         }
-        combined.push_str(&format!("# Source: {rel}\n"));
-        combined.push_str(pruned.trim());
-        combined.push('\n');
+        let raw = fs::read_to_string(&canon)
+            .with_context(|| format!("Failed to read spec file: {}", spec.display()))?;
+        let rel = canon
+            .strip_prefix(&canonical_root)
+            .unwrap_or(&canon)
+            .to_string_lossy()
+            .replace('\\', "/");
+        append_doc(
+            &mut combined,
+            &mut raw_tokens,
+            &mut sources_used,
+            &mut seen_labels,
+            rel,
+            &raw,
+        );
+    }
+
+    // Smart fallback when default state_files are absent and no --spec was passed.
+    if sources_used.is_empty() {
+        for fallback in ["AGENTS.md", "README.md"] {
+            let full_path = canonical_root.join(fallback);
+            let Ok(raw) = fs::read_to_string(&full_path) else {
+                continue;
+            };
+            append_doc(
+                &mut combined,
+                &mut raw_tokens,
+                &mut sources_used,
+                &mut seen_labels,
+                fallback.to_string(),
+                &raw,
+            );
+        }
     }
 
     let redacted = redactor.redact(&combined);
@@ -69,6 +126,28 @@ pub fn distill_state_files(
         sources_used,
         truncated,
     })
+}
+
+fn append_doc(
+    combined: &mut String,
+    raw_tokens: &mut usize,
+    sources_used: &mut Vec<String>,
+    seen_labels: &mut std::collections::HashSet<String>,
+    label: String,
+    raw: &str,
+) {
+    if raw.trim().is_empty() || !seen_labels.insert(label.to_ascii_lowercase()) {
+        return;
+    }
+    sources_used.push(label.clone());
+    *raw_tokens += estimate_tokens(raw);
+    let pruned = prune_historical_sections(raw);
+    if !combined.is_empty() {
+        combined.push_str("\n---\n");
+    }
+    combined.push_str(&format!("# Source: {label}\n"));
+    combined.push_str(pruned.trim());
+    combined.push('\n');
 }
 
 fn prune_historical_sections(markdown: &str) -> String {
@@ -165,5 +244,36 @@ mod tests {
         assert!(!brief.content.contains("sk-test-9999888877776666"));
         assert!(!brief.content.contains("Old milestone item"));
         assert!(brief.content.contains("Finish distiller"));
+    }
+
+    #[test]
+    fn distills_extra_spec_files_and_blocks_escape() {
+        let outer = tempdir().unwrap();
+        let outside = outer.path().join("outside.md");
+        fs::write(&outside, "# Secret outside\n").unwrap();
+
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::write(repo.join("docs/flow.md"), "# Payment Flow\n- Must verify webhook signature.\n").unwrap();
+
+        let cfg = ProjectConfig::default();
+        let brief = distill_state_files_with_extras(&repo, &cfg, &[PathBuf::from("docs/flow.md")]).unwrap();
+        assert_eq!(brief.sources_used, vec!["docs/flow.md"]);
+        assert!(brief.content.contains("Must verify webhook signature"));
+
+        let err = distill_state_files_with_extras(&repo, &cfg, &[PathBuf::from("../outside.md")]).unwrap_err();
+        assert!(err.to_string().contains("UE-02"));
+    }
+
+    #[test]
+    fn falls_back_to_agents_and_readme_when_default_state_files_missing() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("AGENTS.md"), "# Agent Rules\n- Never skip auth.\n").unwrap();
+        fs::write(dir.path().join("README.md"), "# App\n- Handles orders.\n").unwrap();
+
+        let brief = distill_state_files(dir.path(), &ProjectConfig::default()).unwrap();
+        assert_eq!(brief.sources_used, vec!["AGENTS.md", "README.md"]);
+        assert!(brief.content.contains("Never skip auth"));
+        assert!(brief.content.contains("Handles orders"));
     }
 }

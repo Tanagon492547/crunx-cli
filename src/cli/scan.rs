@@ -11,7 +11,7 @@ use crate::cli::ui::print_neofetch_summary;
 use crate::cli::{FailOnSeverity, ReportFormat, ScanFocus};
 use crate::config::load_effective_for_root;
 use crate::config::machine::resolve_client_token;
-use crate::core::distiller::{distill_state_files, DistilledBrief};
+use crate::core::distiller::{distill_state_files_with_extras, DistilledBrief};
 use crate::core::drift::{check_state_drift, DriftStatus};
 use crate::core::graph::{build_dependency_graph_with_budget, DependencyGraph};
 use crate::core::invariants::{extract_invariants, DEFAULT_INVARIANT_BUDGET_TOKENS};
@@ -41,6 +41,8 @@ pub struct ScanOptions {
     pub ephemeral: bool,
     pub fail_on: Option<FailOnSeverity>,
     pub detach: bool,
+    pub static_only: bool,
+    pub spec_files: Vec<PathBuf>,
     pub quiet: bool,
     pub actor: Option<String>,
     pub root: Option<PathBuf>,
@@ -49,6 +51,9 @@ pub struct ScanOptions {
 pub async fn execute(opts: ScanOptions) -> Result<()> {
     if opts.detach && (opts.dry_run || opts.fail_on.is_some()) {
         bail!("`--detach` (`-d`) cannot be combined with `--dry-run` or `--fail-on`.");
+    }
+    if opts.static_only && (opts.dry_run || opts.detach) {
+        bail!("`--static-only` cannot be combined with `--dry-run` or `--detach`.");
     }
 
     let (project_root, effective) = load_effective_for_root(opts.root.clone())?;
@@ -59,7 +64,7 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
 
     let project_id = compute_project_id(&project_root);
     let actor = resolve_actor(opts.actor.as_deref(), &project_root, &effective.project);
-    let brief = distill_state_files(&project_root, &effective.project)?;
+    let brief = distill_state_files_with_extras(&project_root, &effective.project, &opts.spec_files)?;
     let stack_manifest = detect_stack_manifest(&project_root);
     let stack_block = format_stack_block(&stack_manifest);
     let invariants = extract_invariants(&brief.content, DEFAULT_INVARIANT_BUDGET_TOKENS);
@@ -177,7 +182,12 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         .as_ref()
         .map(|p| if p.is_absolute() { p.clone() } else { project_root.join(p) })
         .unwrap_or_else(|| project_root.clone());
-    let static_batch = run_enabled_scanners_async(&static_target, &effective.project.scanners).await;
+    let static_batch = run_enabled_scanners_async(
+        &static_target,
+        &effective.project.scanners,
+        &effective.project.graph.ignore,
+    )
+    .await;
     let diff_hop0_set: Option<std::collections::HashSet<String>> = if opts.diff {
         Some(
             graph
@@ -202,6 +212,79 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
             "[crux] Precision Guard: filtered {} out-of-scope/ignored static noise finding(s).",
             raw_static_len - static_findings.len()
         );
+    }
+
+    if opts.static_only {
+        let target_scope = opts
+            .target
+            .as_ref()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| if opts.diff { "--diff".to_string() } else { ".".to_string() });
+        let mut findings = static_findings;
+        let mut test_cases = Vec::new();
+        verify_receipts(&project_root, &mut findings, &mut test_cases);
+        let report = crate::reporters::model::ScanReport {
+            job_id: generate_ephemeral_id(&project_id, &target_scope),
+            project_id,
+            actor: actor.name,
+            project_name: effective
+                .project
+                .project
+                .name
+                .clone()
+                .unwrap_or_else(|| "static-scan".to_string()),
+            target_scope,
+            model: "static-only (0-token)".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            duration_ms: 0,
+            token_stats: crate::reporters::model::TokenStats {
+                raw_context_tokens: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                distill_saved_tokens: 0,
+                provider_mode: "static".to_string(),
+                estimated_cloud_tokens_saved: 0,
+            },
+            findings,
+            test_cases,
+        };
+        let markdown = MarkdownReporter.render(&report);
+        let saved = write_isolated_report(
+            &effective.reports_dir,
+            &project_root,
+            &report,
+            &markdown,
+            opts.ephemeral,
+            effective.machine.queue.retention_days,
+        )?;
+        let primary_saved_path = saved.as_ref().map(|s| match opts.format {
+            ReportFormat::Json => s.json_path.as_path(),
+            ReportFormat::Md => s.markdown_path.as_path(),
+        });
+        if opts.ephemeral {
+            let rendered = match opts.format {
+                ReportFormat::Json => serde_json::to_string_pretty(&report)?,
+                ReportFormat::Md => markdown,
+            };
+            if opts.quiet {
+                print!("{rendered}");
+            } else {
+                print_neofetch_summary(&report, primary_saved_path, opts.quiet);
+                println!("{rendered}");
+            }
+        } else {
+            print_neofetch_summary(&report, primary_saved_path, opts.quiet);
+        }
+        if let Some(threshold) = opts.fail_on {
+            let count = count_findings_at_or_above(&report.findings, threshold);
+            if count > 0 {
+                bail!(
+                    "CI Gate (--fail-on {:?}): found {count} finding(s) at or above threshold.",
+                    threshold
+                );
+            }
+        }
+        return Ok(());
     }
     if !opts.quiet {
         let missing: Vec<&str> = crate::scanners::probe_scanners(&effective.project.scanners.enabled)

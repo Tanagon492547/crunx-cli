@@ -87,6 +87,7 @@ pub fn tools_list_result() -> Value {
                         "target": { "type": "string", "description": "Relative file or directory inside the locked project root" },
                         "diff": { "type": "boolean", "description": "Smart git diff (uncommitted + untracked + auto branch-diff fallback)" },
                         "base": { "type": "string", "description": "Optional base git ref for diff comparison (e.g. main, develop)" },
+                        "spec_files": { "type": "array", "items": { "type": "string" }, "description": "Optional extra relative spec/plan/flow markdown files to include in state context" },
                         "focus": { "type": "string", "enum": ["all", "security", "test", "perf"] },
                         "route": { "type": "string", "enum": ["scan", "deep-audit", "summarize"], "description": "Model routing role from [routing] (default: scan)" },
                         "confirmed": { "type": "boolean", "description": "Set true along with dry_run_token after user approves CONFIRMATION_REQUIRED" },
