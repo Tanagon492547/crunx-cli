@@ -162,7 +162,8 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 | `crux report [latest\|JOB_ID]` | Read isolated `.md` / `.json` reports (auto-fetches completed remote detached jobs, runs local Receipt Verifier, and saves locally; on-demand `.json` → `.md` conversion at 0 tokens). |
 | `crux stats` | View Token Ledger savings & Model Precision (`--me`, `--leaderboard`, `--days <N\|all>`, `--all`, local or remote Host). |
 | `crux serve` | Start the self-hosted Team HTTP daemon (`--host`, `--port`, `--ephemeral`; uses `~/.crux/server.token` or env `CRUX_SERVER_TOKEN`, exposes `/api/health` limits, `/api/stats`, `/api/feedback`, and `/api/jobs/{id}/cancel`). |
-| `crux mcp` | Start the async MCP server over `stdio` (5 tools including `submit_feedback`, Smart `--diff` `base`, `UE-03` guard, Remote Host `server_url`, and actionable `"guidance"` in `get_scan_status`). |
+| `crux mcp` | Start the async MCP server over `stdio` (5 tools including `submit_feedback`, Smart `--diff` `base`, `spec_files`, `UE-03` guard, Remote Host `server_url`, and actionable `"guidance"` in `get_scan_status`). |
+| `crux help [COMMAND]` | Show the Quick Start cheat sheet (including `--static-only`, `--spec`, `model connect`, and Docker-style aliases) or detailed flags for any subcommand. |
 
 ### Configuration, Smart Routing, MCP & Team Daemon
 

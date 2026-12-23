@@ -27,7 +27,8 @@ Quick Start:
   Host Server       : crux init  ->  crux serve --host 0.0.0.0 --ephemeral
   Client PC         : crux login http://<HOST_IP>:4815  ->  crux scan --diff
   Background Scan   : crux scan --diff -d  ->  crux ps -a  |  crux logs -f  |  crux stop <ID>
-  Switch Model      : crux model list  |  crux model set <MODEL>
+  Fast 0-Token Scan : crux scan --static-only  |  crux scan --diff --spec docs/plan.md
+  Models & Cloud    : crux model list  |  crux model set <MODEL>  |  crux model connect <PRESET>
   Upgraded GPU/RAM? : crux init --rescan-hardware
 
 Need help? Run `crux doctor` to check your setup, or `crux help <command>` for details.";
@@ -128,7 +129,7 @@ pub enum Commands {
     /// Revoke the active remote session and reset server_url
     Logout,
 
-    /// Verify providers, static scanners, permissions, and repo safety (UE-06)
+    /// Verify hardware, budget, providers, static scanners, permissions, and repo safety (UE-06)
     Doctor,
 
     /// Run a hybrid 0-token + AI security/test scan
@@ -215,13 +216,13 @@ pub enum Commands {
         all: bool,
     },
 
-    /// Inspect configured/installed models or switch the active model
+    /// Inspect, switch, or securely connect/disconnect Local & Cloud AI models
     Model {
         #[command(subcommand)]
         action: Option<model::ModelAction>,
     },
 
-    /// Record, list, or delete feedback on findings (teaches CRUX to avoid repeated false positives)
+    /// Record, list, delete, or export (--export) feedback on findings (teaches CRUX to avoid repeated false positives)
     Feedback {
         /// Finding ID (e.g. SEC-001) — required when recording feedback
         finding_id: Option<String>,
@@ -520,7 +521,8 @@ mod tests {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Quick Start"));
         assert!(help.contains("crux login"));
-        assert!(help.contains("crux model"));
+        assert!(help.contains("crux model connect"));
+        assert!(help.contains("--static-only"));
         assert!(help.contains("--rescan-hardware"));
     }
 
