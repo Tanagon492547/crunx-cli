@@ -85,8 +85,8 @@ pub fn verify_receipts(
         tc.evidence = Some(ev);
     }
 
-    // Mask any raw secret values copied into AI descriptions/snippets AFTER verifying against disk.
-    redact_finding_secrets(findings, &[]);
+    // Mask any raw secret values copied into AI descriptions/fixes/snippets/test cases AFTER verifying against disk.
+    redact_report_secrets(findings, test_cases, &[]);
 
     summary
 }
@@ -95,6 +95,43 @@ pub fn verify_receipts(
 /// Scrubs recognized tokens and literal secret assignments from finding prose and evidence snippets
 /// so verified hardcoded-secret findings pinpoint the line without printing raw secret values.
 pub fn redact_finding_secrets(findings: &mut [Finding], custom_patterns: &[String]) {
+    redact_report_secrets(findings, &mut [], custom_patterns);
+}
+
+fn is_env_var_identifier(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && trimmed.contains('_')
+}
+
+fn harvest_and_replace_regex(
+    text: &str,
+    re: &regex::Regex,
+    harvested: &mut std::collections::HashSet<String>,
+) -> String {
+    re.replace_all(text, |caps: &regex::Captures<'_>| {
+        let prefix = &caps[1];
+        let val = &caps[2];
+        let suffix = &caps[3];
+        if val.len() >= 6 && !val.contains("[REDACTED:") && !is_env_var_identifier(val) {
+            harvested.insert(val.to_string());
+        }
+        format!("{prefix}[REDACTED:SECRET]{suffix}")
+    })
+    .into_owned()
+}
+
+/// Harvest-and-sweep Secret Shield across ALL finding fields AND suggested test cases.
+/// Any literal secret captured in an assignment/fallback/prose pattern is subsequently replaced
+/// wherever it appears verbatim in titles, descriptions, fix suggestions, or test cases.
+pub fn redact_report_secrets(
+    findings: &mut [Finding],
+    test_cases: &mut [TestCase],
+    custom_patterns: &[String],
+) {
     let redactor = crate::core::redactor::Redactor::new(custom_patterns)
         .or_else(|_| crate::core::redactor::Redactor::new(&[]))
         .ok();
@@ -102,6 +139,12 @@ pub fn redact_finding_secrets(findings: &mut [Finding], custom_patterns: &[Strin
         r#"(?i)((?:secret|token|password|passwd|api[_-]?key|private[_-]?key)[^\n"'`\\]{0,36}(?:\\?"\s*)?(?:[:=]|(?:\|\||\?\?))\s*(?:\\"|['"`]))((?:\\[^"]|[^'"`\n\\]){4,})((?:\\"|['"`]))"#,
     )
     .ok();
+    let prose_re = regex::Regex::new(
+        r#"(?i)((?:literal|fallback|hardcoded)\s+(?:string\s+|value\s+|secret\s+)?(?:\\"|['"`]))((?:\\[^"]|[^'"`\n\\]){6,})((?:\\"|['"`]))"#,
+    )
+    .ok();
+
+    let mut harvested: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for f in findings.iter_mut() {
         if let Some(ref r) = redactor {
@@ -113,7 +156,8 @@ pub fn redact_finding_secrets(findings: &mut [Finding], custom_patterns: &[Strin
                 }
             }
         }
-        let lower_meta = format!("{} {}", f.title, f.description).to_ascii_lowercase();
+        let lower_meta = format!("{} {} {}", f.title, f.description, f.fix_suggestion)
+            .to_ascii_lowercase();
         let is_secret_related = [
             "secret",
             "password",
@@ -127,15 +171,104 @@ pub fn redact_finding_secrets(findings: &mut [Finding], custom_patterns: &[Strin
         .any(|k| lower_meta.contains(k));
         if is_secret_related {
             if let Some(ref re) = assign_re {
-                f.description = re
-                    .replace_all(&f.description, "${1}[REDACTED:SECRET]${3}")
-                    .into_owned();
+                f.description = harvest_and_replace_regex(&f.description, re, &mut harvested);
+                f.fix_suggestion = harvest_and_replace_regex(&f.fix_suggestion, re, &mut harvested);
                 if let Some(ref mut ev) = f.evidence {
                     if let Some(ref snip) = ev.snippet {
-                        ev.snippet = Some(
-                            re.replace_all(snip, "${1}[REDACTED:SECRET]${3}")
-                                .into_owned(),
-                        );
+                        ev.snippet = Some(harvest_and_replace_regex(snip, re, &mut harvested));
+                    }
+                }
+            }
+            if let Some(ref re) = prose_re {
+                f.description = harvest_and_replace_regex(&f.description, re, &mut harvested);
+                f.fix_suggestion = harvest_and_replace_regex(&f.fix_suggestion, re, &mut harvested);
+                if let Some(ref mut ev) = f.evidence {
+                    if let Some(ref snip) = ev.snippet {
+                        ev.snippet = Some(harvest_and_replace_regex(snip, re, &mut harvested));
+                    }
+                }
+            }
+        }
+    }
+
+    for tc in test_cases.iter_mut() {
+        if let Some(ref r) = redactor {
+            tc.title = r.redact(&tc.title).text;
+            for step in &mut tc.steps {
+                *step = r.redact(step).text;
+            }
+            tc.expected_result = r.redact(&tc.expected_result).text;
+            if let Some(ref snip) = tc.code_snippet {
+                tc.code_snippet = Some(r.redact(snip).text);
+            }
+            if let Some(ref mut ev) = tc.evidence {
+                if let Some(ref snip) = ev.snippet {
+                    ev.snippet = Some(r.redact(snip).text);
+                }
+            }
+        }
+        if let Some(ref re) = assign_re {
+            for step in &mut tc.steps {
+                *step = harvest_and_replace_regex(step, re, &mut harvested);
+            }
+            tc.expected_result = harvest_and_replace_regex(&tc.expected_result, re, &mut harvested);
+            if let Some(ref snip) = tc.code_snippet {
+                tc.code_snippet = Some(harvest_and_replace_regex(snip, re, &mut harvested));
+            }
+            if let Some(ref mut ev) = tc.evidence {
+                if let Some(ref snip) = ev.snippet {
+                    ev.snippet = Some(harvest_and_replace_regex(snip, re, &mut harvested));
+                }
+            }
+        }
+    }
+
+    if !harvested.is_empty() {
+        let mut literals: Vec<String> = harvested.into_iter().collect();
+        literals.sort_by(|a, b| b.len().cmp(&a.len()));
+        for lit in &literals {
+            for f in findings.iter_mut() {
+                if f.title.contains(lit.as_str()) {
+                    f.title = f.title.replace(lit.as_str(), "[REDACTED:SECRET]");
+                }
+                if f.description.contains(lit.as_str()) {
+                    f.description = f.description.replace(lit.as_str(), "[REDACTED:SECRET]");
+                }
+                if f.fix_suggestion.contains(lit.as_str()) {
+                    f.fix_suggestion = f.fix_suggestion.replace(lit.as_str(), "[REDACTED:SECRET]");
+                }
+                if let Some(ref mut ev) = f.evidence {
+                    if let Some(ref snip) = ev.snippet {
+                        if snip.contains(lit.as_str()) {
+                            ev.snippet = Some(snip.replace(lit.as_str(), "[REDACTED:SECRET]"));
+                        }
+                    }
+                }
+            }
+            for tc in test_cases.iter_mut() {
+                if tc.title.contains(lit.as_str()) {
+                    tc.title = tc.title.replace(lit.as_str(), "[REDACTED:SECRET]");
+                }
+                for step in &mut tc.steps {
+                    if step.contains(lit.as_str()) {
+                        *step = step.replace(lit.as_str(), "[REDACTED:SECRET]");
+                    }
+                }
+                if tc.expected_result.contains(lit.as_str()) {
+                    tc.expected_result = tc
+                        .expected_result
+                        .replace(lit.as_str(), "[REDACTED:SECRET]");
+                }
+                if let Some(ref snip) = tc.code_snippet {
+                    if snip.contains(lit.as_str()) {
+                        tc.code_snippet = Some(snip.replace(lit.as_str(), "[REDACTED:SECRET]"));
+                    }
+                }
+                if let Some(ref mut ev) = tc.evidence {
+                    if let Some(ref snip) = ev.snippet {
+                        if snip.contains(lit.as_str()) {
+                            ev.snippet = Some(snip.replace(lit.as_str(), "[REDACTED:SECRET]"));
+                        }
                     }
                 }
             }
@@ -419,5 +552,42 @@ mod tests {
             findings[0].description
         );
         assert!(findings[0].description.contains("[REDACTED:SECRET]"));
+    }
+
+    #[test]
+    fn redacts_harvested_secret_across_details_fix_suggestion_and_test_cases() {
+        let dummy_val = format!("demo-harvest-{}", "secret-token-7788");
+        let mut finding = make_finding(
+            "src/app/api/seed/route.ts",
+            Some(75),
+            Some(&format!(
+                "const s = process.env.ADMIN_SEED_SECRET || \"{dummy_val}\";"
+            )),
+        );
+        finding.title = "Hardcoded fallback seed secret".to_string();
+        finding.description = format!(
+            "If ADMIN_SEED_SECRET is unset, endpoint accepts '{dummy_val}' directly."
+        );
+        finding.fix_suggestion =
+            format!("Remove '{dummy_val}' and require ADMIN_SEED_SECRET in env.");
+        let mut findings = vec![finding];
+        let mut test_cases = vec![TestCase {
+            title: "Rejects default seed header".to_string(),
+            target_file: "src/app/api/seed/route.ts".to_string(),
+            scenario_type: ScenarioType::Auth,
+            steps: vec![format!("POST /api/seed with header value {dummy_val}")],
+            expected_result: "Returns 401 Unauthorized".to_string(),
+            code_snippet: Some(format!("curl -H 'x-seed-secret: {dummy_val}' /api/seed")),
+            evidence: None,
+        }];
+
+        redact_report_secrets(&mut findings, &mut test_cases, &[]);
+        assert!(!findings[0].description.contains(&dummy_val));
+        assert!(!findings[0].fix_suggestion.contains(&dummy_val));
+        assert!(findings[0].description.contains("ADMIN_SEED_SECRET"));
+        assert!(findings[0].fix_suggestion.contains("ADMIN_SEED_SECRET"));
+        assert!(!test_cases[0].steps[0].contains(&dummy_val));
+        assert!(!test_cases[0].code_snippet.as_deref().unwrap().contains(&dummy_val));
+        assert!(test_cases[0].steps[0].contains("[REDACTED:SECRET]"));
     }
 }

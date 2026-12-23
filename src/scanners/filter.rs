@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::identity::normalize_canonical_path;
@@ -36,11 +36,17 @@ const PLACEHOLDER_MARKERS: &[&str] = &[
     "...",
     "<your",
     "your_",
+    "your-secret",
+    "your-key",
+    "change-me",
+    "secret-key-here",
     "placeholder",
     "example",
     "changeme",
     "dummy",
     "xxx",
+    "0123456789",
+    "1234567890",
 ];
 
 /// Filters deterministic 0-token static scanner findings before they enter prompts or reports:
@@ -143,42 +149,85 @@ fn is_ignored_build_or_local_env(rel_path: &str) -> bool {
     false
 }
 
+fn find_enclosing_git_root(project_root: &Path, rel_path: &str) -> Option<PathBuf> {
+    let full = project_root.join(rel_path);
+    let mut cur = full.parent()?;
+    while cur.starts_with(project_root) {
+        if cur.join(".git").exists() {
+            return Some(cur.to_path_buf());
+        }
+        if cur == project_root {
+            break;
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
 fn batch_git_check_ignore(project_root: &Path, paths: &[String]) -> HashSet<String> {
     let mut ignored = HashSet::new();
     if paths.is_empty() {
         return ignored;
     }
 
-    let mut child = match Command::new("git")
-        .args(["check-ignore", "--stdin"])
-        .current_dir(project_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return ignored,
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        for p in paths {
-            let _ = writeln!(stdin, "{}", p.replace('\\', "/"));
+    let mut grouped: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
+    for p in paths {
+        let Some(repo_root) = find_enclosing_git_root(project_root, p) else {
+            continue;
+        };
+        let full = project_root.join(p);
+        let Ok(rel_to_repo) = full.strip_prefix(&repo_root) else {
+            continue;
+        };
+        let rel_repo_str = rel_to_repo.to_string_lossy().replace('\\', "/");
+        if rel_repo_str.is_empty() {
+            continue;
         }
+        grouped
+            .entry(repo_root)
+            .or_default()
+            .push((rel_repo_str, p.replace('\\', "/").to_ascii_lowercase()));
     }
 
-    let Ok(output) = child.wait_with_output() else {
-        return ignored;
-    };
-    // git check-ignore exits 0 (some ignored) or 1 (none ignored); ignore other fatal errors (e.g. not a git repo).
-    if !matches!(output.status.code(), Some(0 | 1)) {
-        return ignored;
-    }
+    for (repo_root, entries) in grouped {
+        let mut child = match Command::new("git")
+            .args(["check-ignore", "--stdin"])
+            .current_dir(&repo_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
 
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let trimmed = line.trim().replace('\\', "/").to_ascii_lowercase();
-        if !trimmed.is_empty() {
-            ignored.insert(trimmed);
+        let mut lookup: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(mut stdin) = child.stdin.take() {
+            for (rel_repo, orig_lower) in &entries {
+                let _ = writeln!(stdin, "{rel_repo}");
+                lookup
+                    .entry(rel_repo.to_ascii_lowercase())
+                    .or_default()
+                    .push(orig_lower.clone());
+            }
+        }
+
+        let Ok(output) = child.wait_with_output() else {
+            continue;
+        };
+        // git check-ignore exits 0 (some ignored) or 1 (none ignored); skip other fatal errors.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            continue;
+        }
+
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim().replace('\\', "/").to_ascii_lowercase();
+            if let Some(originals) = lookup.get(&trimmed) {
+                for orig in originals {
+                    ignored.insert(orig.clone());
+                }
+            }
         }
     }
     ignored
@@ -204,6 +253,11 @@ fn is_gitleaks_noise(project_root: &Path, rel: &str, line_opt: Option<usize>) ->
     let is_doc_or_example = file_name.contains(".env.example")
         || file_name.contains(".env.sample")
         || file_name.contains(".env.template")
+        || file_name.contains("_example.")
+        || file_name.contains(".example.")
+        || file_name.contains("_sample.")
+        || file_name.contains(".sample.")
+        || file_name.starts_with("new text document")
         || file_name.ends_with(".md");
     if is_doc_or_example {
         let lower_line = line.to_ascii_lowercase();
@@ -277,5 +331,39 @@ mod tests {
         let out = filter_static_findings(root, input, Some(&allowed));
         let ids: Vec<&str> = out.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, vec!["GITLEAKS-007", "OSV-001"]);
+    }
+
+    #[test]
+    fn filters_nested_subrepo_gitignored_env_and_example_placeholders_while_keeping_real_root_secrets() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // Workspace root has NO .git; nested backend/ HAS its own .git + .gitignore.
+        let backend = root.join("backend");
+        fs::create_dir_all(&backend).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&backend)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(backend.join(".gitignore"), ".env\n").unwrap();
+        fs::write(backend.join(".env"), "STRIPE_KEY=mock_test_value\n").unwrap();
+        fs::write(
+            root.join("caching_example.go"),
+            "const key = \"0123456789abcdef0123456789abcdef\"\n",
+        )
+        .unwrap();
+        let fake_pat = format!("{}{}", "ghp", "_mockRealRootToken1234567890abcdef");
+        fs::write(root.join("token-server-git.txt"), format!("{fake_pat}\n")).unwrap();
+
+        let input = vec![
+            mk_finding("GITLEAKS-001", "backend/.env", Some(1)),
+            mk_finding("GITLEAKS-002", "caching_example.go", Some(1)),
+            mk_finding("GITLEAKS-003", "token-server-git.txt", Some(1)),
+        ];
+
+        let out = filter_static_findings(root, input, None);
+        let ids: Vec<&str> = out.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["GITLEAKS-003"]);
     }
 }

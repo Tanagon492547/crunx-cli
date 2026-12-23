@@ -97,7 +97,14 @@ pub fn distill_state_files_with_extras(
 
     // Smart fallback when default state_files are absent and no --spec was passed.
     if sources_used.is_empty() {
-        for fallback in ["AGENTS.md", "README.md"] {
+        for fallback in [
+            "AGENTS.md",
+            "docs/plan.md",
+            "docs/PLAN.md",
+            "docs/architecture.md",
+            "docs/ARCHITECTURE.md",
+            "README.md",
+        ] {
             let full_path = canonical_root.join(fallback);
             let Ok(raw) = fs::read_to_string(&full_path) else {
                 continue;
@@ -275,5 +282,26 @@ mod tests {
         assert_eq!(brief.sources_used, vec!["AGENTS.md", "README.md"]);
         assert!(brief.content.contains("Never skip auth"));
         assert!(brief.content.contains("Handles orders"));
+    }
+
+    #[test]
+    fn auto_detects_docs_plan_md_and_architecture_in_fallback() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        fs::write(
+            dir.path().join("docs/plan.md"),
+            "# Auth Plan\n- Uses HTTP-only session cookie.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("docs/architecture.md"),
+            "# Architecture\n- Next.js App Router + API routes.\n",
+        )
+        .unwrap();
+
+        let brief = distill_state_files(dir.path(), &ProjectConfig::default()).unwrap();
+        assert_eq!(brief.sources_used, vec!["docs/plan.md", "docs/architecture.md"]);
+        assert!(brief.content.contains("HTTP-only session cookie"));
+        assert!(brief.content.contains("Next.js App Router"));
     }
 }

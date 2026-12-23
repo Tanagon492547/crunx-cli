@@ -18,10 +18,16 @@ pub struct StackManifest {
 pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
     let mut m = StackManifest::default();
     let mut pkg_paths = vec![project_root.join("package.json")];
+    let mut cargo_paths = vec![project_root.join("Cargo.toml")];
+    let mut go_mod_paths = vec![project_root.join("go.mod")];
+    let mut pyproject_paths = vec![project_root.join("pyproject.toml")];
     let mut seen_paths = std::collections::HashSet::new();
     seen_paths.insert(project_root.join("package.json"));
+    seen_paths.insert(project_root.join("Cargo.toml"));
+    seen_paths.insert(project_root.join("go.mod"));
+    seen_paths.insert(project_root.join("pyproject.toml"));
 
-    // Scan ALL 1-level subdirectories (e.g. `blockcert-backend/package.json`, `frontend/`, `apps/`)
+    // Scan ALL 1-level subdirectories (e.g. `blockcert-backend/package.json`, `backend/go.mod`, `frontend/`, `apps/`)
     if let Ok(entries) = fs::read_dir(project_root) {
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -37,6 +43,18 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
             let p = dir.join("package.json");
             if p.is_file() && seen_paths.insert(p.clone()) {
                 pkg_paths.push(p);
+            }
+            let c = dir.join("Cargo.toml");
+            if c.is_file() && seen_paths.insert(c.clone()) {
+                cargo_paths.push(c);
+            }
+            let g = dir.join("go.mod");
+            if g.is_file() && seen_paths.insert(g.clone()) {
+                go_mod_paths.push(g);
+            }
+            let py = dir.join("pyproject.toml");
+            if py.is_file() && seen_paths.insert(py.clone()) {
+                pyproject_paths.push(py);
             }
         }
     }
@@ -116,7 +134,10 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         }
     }
 
-    if let Ok(raw) = fs::read_to_string(project_root.join("Cargo.toml")) {
+    for cargo_path in cargo_paths {
+        let Ok(raw) = fs::read_to_string(&cargo_path) else {
+            continue;
+        };
         let lower = raw.to_ascii_lowercase();
         if lower.contains("sqlx") || lower.contains("diesel") || lower.contains("rusqlite") {
             m.has_typed_orm = true;
@@ -127,18 +148,24 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         }
     }
 
-    if let Ok(raw) = fs::read_to_string(project_root.join("go.mod")) {
+    for go_mod_path in go_mod_paths {
+        let Ok(raw) = fs::read_to_string(&go_mod_path) else {
+            continue;
+        };
         let lower = raw.to_ascii_lowercase();
         if lower.contains("gorm.io/gorm") {
             m.has_typed_orm = true;
             push_unique(
                 &mut m.summary_lines,
-                "DB (Go): GORM detected — flag SQLi only on raw concatenated queries (Raw/Exec with fmt.Sprintf).",
+                "DB (Go/GORM v2): Updates(map[string]any) resolves Go struct field names via Schema.LookUpField — DO NOT flag Go struct field names in Updates(map) as missing DB columns; flag SQLi only on raw concatenated queries (Raw/Exec with fmt.Sprintf).",
             );
         }
     }
 
-    if let Ok(raw) = fs::read_to_string(project_root.join("pyproject.toml")) {
+    for pyproject_path in pyproject_paths {
+        let Ok(raw) = fs::read_to_string(&pyproject_path) else {
+            continue;
+        };
         let lower = raw.to_ascii_lowercase();
         if lower.contains("sqlalchemy") || lower.contains("django") {
             m.has_typed_orm = true;
@@ -262,7 +289,13 @@ pub fn post_filter_findings(findings: &mut Vec<Finding>, manifest: &StackManifes
             let has_real_sink = snippet_lower.contains("dangerouslysetinnerhtml")
                 || snippet_lower.contains("innerhtml")
                 || snippet_lower.contains("select ");
-            if claims_backend_auth_or_sqli && !has_real_sink {
+            let is_open_redirect = text.contains("open redirect")
+                || text.contains("unsafe redirect")
+                || snippet_lower.contains("location.href")
+                || snippet_lower.contains("window.location")
+                || snippet_lower.contains("location.assign")
+                || snippet_lower.contains("location.replace");
+            if claims_backend_auth_or_sqli && !has_real_sink && !is_open_redirect {
                 f.severity = Severity::P3;
                 f.description.push_str(
                     " [Auto-downgraded: Frontend UI component — verify auth/role in enclosing middleware/backend]",
@@ -551,5 +584,57 @@ mod tests {
         let suppressed = post_filter_findings(&mut findings, &manifest);
         assert_eq!(suppressed, 1);
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn preserves_client_open_redirect_severity_on_frontend_ui() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies":{"next":"15.0.0","react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        let manifest = detect_stack_manifest(dir.path());
+        let mut findings = vec![Finding {
+            id: "SEC-004".to_string(),
+            severity: Severity::P2,
+            source: FindingSource::Ai,
+            category: FindingCategory::Security,
+            file: "src/app/(auth)/login/page.tsx".to_string(),
+            line: Some(27),
+            title: "Open redirect via unvalidated from parameter".to_string(),
+            description: "Post-login authentication flow assigns unvalidated ?from= URL to window.location.href.".to_string(),
+            fix_suggestion: "Allow only same-origin relative paths.".to_string(),
+            evidence: Some(Evidence {
+                file: "src/app/(auth)/login/page.tsx".to_string(),
+                line_start: Some(27),
+                line_end: Some(27),
+                snippet: Some("window.location.href = targetUrl;".to_string()),
+                rule_id: None,
+                verified: true,
+            }),
+        }];
+
+        post_filter_findings(&mut findings, &manifest);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::P2);
+        assert!(!findings[0].description.contains("Auto-downgraded"));
+    }
+
+    #[test]
+    fn detects_subdir_go_mod_gorm_v2_stack_guard() {
+        let dir = tempdir().unwrap();
+        let backend = dir.path().join("backend");
+        fs::create_dir_all(&backend).unwrap();
+        fs::write(
+            backend.join("go.mod"),
+            "module example.com/shop\n\nrequire gorm.io/gorm v1.31.1\n",
+        )
+        .unwrap();
+        let manifest = detect_stack_manifest(dir.path());
+        assert!(manifest.has_typed_orm);
+        let block = format_stack_block(&manifest);
+        assert!(block.contains("GORM v2"));
+        assert!(block.contains("Schema.LookUpField"));
     }
 }
