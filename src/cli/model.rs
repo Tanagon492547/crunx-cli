@@ -380,6 +380,7 @@ mod tests {
                 timeout_sec: Some(300),
                 unload_after_scan: true,
                 num_ctx: None,
+                think: None,
                 api_key: None,
             },
         );

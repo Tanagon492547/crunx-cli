@@ -4,8 +4,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::core::graph::is_ignored_by_patterns;
 use crate::identity::normalize_canonical_path;
+use crate::queue::feedback::StaticFpRule;
 use crate::reporters::model::Finding;
+
+#[derive(Debug, Default)]
+pub struct StaticFilterOptions<'a> {
+    pub diff_hop0_files: Option<&'a HashSet<String>>,
+    pub fp_ignore_paths: &'a [String],
+    pub static_fp_rules: &'a [StaticFpRule],
+}
 
 const IGNORED_DIRS: &[&str] = &[
     ".next",
@@ -56,8 +65,26 @@ const PLACEHOLDER_MARKERS: &[&str] = &[
 /// 4. Drops obvious Gitleaks public client keys (`NEXT_PUBLIC_*`, `VITE_*`, etc.) and doc/example placeholders.
 pub fn filter_static_findings(
     project_root: &Path,
-    mut findings: Vec<Finding>,
+    findings: Vec<Finding>,
     diff_hop0_files: Option<&HashSet<String>>,
+) -> Vec<Finding> {
+    filter_static_findings_with_options(
+        project_root,
+        findings,
+        &StaticFilterOptions {
+            diff_hop0_files,
+            fp_ignore_paths: &[],
+            static_fp_rules: &[],
+        },
+    )
+}
+
+/// Extended 0-token static finding filter supporting `.crux.toml` `fp_ignore_paths`,
+/// exact SQLite static `fp` memory rules, and `--diff` OSV unchanged-lockfile tags.
+pub fn filter_static_findings_with_options(
+    project_root: &Path,
+    mut findings: Vec<Finding>,
+    opts: &StaticFilterOptions<'_>,
 ) -> Vec<Finding> {
     if findings.is_empty() {
         return findings;
@@ -81,30 +108,100 @@ pub fn filter_static_findings(
 
     findings
         .into_iter()
-        .filter(|f| {
+        .filter_map(|mut f| {
             let is_osv = f.id.starts_with("OSV-");
             let rel = f.file.as_str();
             let rel_lower = rel.to_ascii_lowercase();
 
             if is_ignored_build_or_local_env(rel) {
-                return false;
+                return None;
+            }
+            if !opts.fp_ignore_paths.is_empty()
+                && is_ignored_by_patterns(&project_root.join(rel), project_root, opts.fp_ignore_paths)
+            {
+                return None;
+            }
+            if matches_exact_static_fp_rule(&f, &rel_lower, opts.static_fp_rules) {
+                return None;
             }
             if !is_osv && gitignored.contains(&rel_lower) {
-                return false;
+                return None;
             }
             if !is_osv {
-                if let Some(allowed) = diff_hop0_files {
+                if let Some(allowed) = opts.diff_hop0_files {
                     if !allowed.contains(&rel_lower) {
-                        return false;
+                        return None;
                     }
+                }
+            } else if let Some(allowed) = opts.diff_hop0_files {
+                if !allowed.contains(&rel_lower)
+                    && !f.description.contains("unchanged in --diff")
+                {
+                    f.description
+                        .push_str(" [Repo-wide dependency — lockfile unchanged in --diff]");
                 }
             }
             if f.id.starts_with("GITLEAKS-") && is_gitleaks_noise(project_root, rel, f.line) {
-                return false;
+                return None;
             }
-            true
+            Some(f)
         })
         .collect()
+}
+
+fn scanner_prefix_for_id(finding_id: &str) -> Option<&'static str> {
+    let upper = finding_id.to_ascii_uppercase();
+    if upper.starts_with("GITLEAKS-") {
+        Some("gitleaks")
+    } else if upper.starts_with("OSV-") {
+        Some("osv")
+    } else if upper.starts_with("SEMGREP-") {
+        Some("semgrep")
+    } else {
+        None
+    }
+}
+
+fn matches_exact_static_fp_rule(
+    finding: &Finding,
+    rel_lower: &str,
+    rules: &[StaticFpRule],
+) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let Some(prefix) = scanner_prefix_for_id(&finding.id) else {
+        return false;
+    };
+    let id_lower = finding.id.to_ascii_lowercase();
+    let rule_id_lower = finding
+        .evidence
+        .as_ref()
+        .and_then(|e| e.rule_id.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    rules.iter().any(|rule| {
+        if rule.scanner_prefix != prefix {
+            return false;
+        }
+        let key = rule.pattern_key.as_str();
+        if key == rel_lower || key == format!("{rel_lower}::{id_lower}") {
+            return true;
+        }
+        if let Some(ref rid) = rule_id_lower {
+            if !rid.is_empty() && key == format!("{rel_lower}::{rid}") {
+                return true;
+            }
+        }
+        // Only allow basename/subpath match when pattern_key contains a concrete file extension or path separator.
+        if (key.contains('.') || key.contains('/'))
+            && !key.contains('*')
+            && rel_lower.ends_with(&format!("/{key}"))
+        {
+            return true;
+        }
+        false
+    })
 }
 
 fn normalize_root_str(project_root: &Path) -> String {
@@ -365,5 +462,54 @@ mod tests {
         let out = filter_static_findings(root, input, None);
         let ids: Vec<&str> = out.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, vec!["GITLEAKS-003"]);
+    }
+
+    #[test]
+    fn applies_fp_ignore_paths_exact_static_fp_memory_and_osv_diff_tag() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("demo")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let fake_tok = format!("{}{}", "ghp", "_mockTestSecretValue1234567890ab");
+        fs::write(root.join("demo/package-lock.json"), "{}").unwrap();
+        fs::write(root.join("src/tutorial_example.go"), format!("{fake_tok}\n")).unwrap();
+        fs::write(root.join("src/new_real.go"), format!("{fake_tok}\n")).unwrap();
+        fs::write(root.join("package-lock.json"), "{}").unwrap();
+        fs::write(root.join("app-lock.json"), "{}").unwrap();
+
+        let input = vec![
+            mk_finding("OSV-001", "demo/package-lock.json", None),
+            mk_finding("OSV-002", "package-lock.json", None),
+            mk_finding("OSV-003", "app-lock.json", None),
+            mk_finding("GITLEAKS-001", "src/tutorial_example.go", Some(1)),
+            mk_finding("GITLEAKS-002", "src/new_real.go", Some(1)),
+        ];
+        let mut allowed = HashSet::new();
+        allowed.insert("app-lock.json".to_string());
+        allowed.insert("src/tutorial_example.go".to_string());
+        allowed.insert("src/new_real.go".to_string());
+        let ignore = vec!["demo/**".to_string()];
+        let rules = vec![StaticFpRule {
+            scanner_prefix: "gitleaks".to_string(),
+            pattern_key: "tutorial_example.go".to_string(),
+        }];
+
+        let out = filter_static_findings_with_options(
+            root,
+            input,
+            &StaticFilterOptions {
+                diff_hop0_files: Some(&allowed),
+                fp_ignore_paths: &ignore,
+                static_fp_rules: &rules,
+            },
+        );
+        let ids: Vec<&str> = out.iter().map(|f| f.id.as_str()).collect();
+        // demo OSV dropped by fp_ignore_paths; tutorial_example dropped by exact fp memory; new_real KEPT!
+        assert_eq!(ids, vec!["OSV-002", "OSV-003", "GITLEAKS-002"]);
+
+        let osv_unchanged = out.iter().find(|f| f.id == "OSV-002").unwrap();
+        assert!(osv_unchanged.description.contains("unchanged in --diff"));
+        let osv_changed = out.iter().find(|f| f.id == "OSV-003").unwrap();
+        assert!(!osv_changed.description.contains("unchanged in --diff"));
     }
 }

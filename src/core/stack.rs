@@ -10,6 +10,7 @@ pub struct StackManifest {
     pub has_prisma: bool,
     pub has_typed_orm: bool,
     pub has_react: bool,
+    pub has_nextjs_16_plus: bool,
     pub has_nosql_sdk: bool,
     pub is_markdown_only_output: bool,
 }
@@ -114,6 +115,13 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         if lower.contains("\"react\"") || lower.contains("\"next\"") {
             m.has_react = true;
         }
+        if detect_nextjs_major(&raw).is_some_and(|maj| maj >= 16) {
+            m.has_nextjs_16_plus = true;
+            push_unique(
+                &mut m.summary_lines,
+                "Next.js 16+: proxy.ts (export function proxy) is the official replacement for middleware.ts — DO NOT flag proxy.ts as unused/dead or report missing middleware.ts.",
+            );
+        }
         if lower.contains("\"react\"")
             || lower.contains("\"next\"")
             || lower.contains("\"vue\"")
@@ -176,9 +184,24 @@ pub fn detect_stack_manifest(project_root: &Path) -> StackManifest {
         }
     }
 
-    // Keep injected block compact (<= 5 lines).
-    m.summary_lines.truncate(5);
+    // Keep injected block compact (<= 6 lines).
+    m.summary_lines.truncate(6);
     m
+}
+
+fn detect_nextjs_major(raw_pkg_json: &str) -> Option<u32> {
+    let val: serde_json::Value = serde_json::from_str(raw_pkg_json).ok()?;
+    let ver = val
+        .get("dependencies")
+        .and_then(|d| d.get("next"))
+        .or_else(|| val.get("devDependencies").and_then(|d| d.get("next")))
+        .and_then(|v| v.as_str())?;
+    let start = ver.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = ver[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok()
 }
 
 pub fn format_stack_block(manifest: &StackManifest) -> String {
@@ -636,5 +659,28 @@ mod tests {
         let block = format_stack_block(&manifest);
         assert!(block.contains("GORM v2"));
         assert!(block.contains("Schema.LookUpField"));
+    }
+
+    #[test]
+    fn detects_nextjs_16_proxy_ts_guard_and_skips_nextjs_15() {
+        let dir16 = tempdir().unwrap();
+        fs::write(
+            dir16.path().join("package.json"),
+            r#"{"dependencies":{"next":"^16.1.0","react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        let m16 = detect_stack_manifest(dir16.path());
+        assert!(m16.has_nextjs_16_plus);
+        assert!(format_stack_block(&m16).contains("proxy.ts"));
+
+        let dir15 = tempdir().unwrap();
+        fs::write(
+            dir15.path().join("package.json"),
+            r#"{"dependencies":{"next":"15.2.0","react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        let m15 = detect_stack_manifest(dir15.path());
+        assert!(!m15.has_nextjs_16_plus);
+        assert!(!format_stack_block(&m15).contains("proxy.ts"));
     }
 }

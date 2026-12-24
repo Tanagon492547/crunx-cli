@@ -229,6 +229,7 @@ fn apply_connect_config(
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         },
     );

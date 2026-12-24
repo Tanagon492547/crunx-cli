@@ -4,7 +4,9 @@ pub mod lockfile;
 pub mod osv;
 pub mod semgrep;
 
-pub use filter::filter_static_findings;
+pub use filter::{
+    filter_static_findings, filter_static_findings_with_options, StaticFilterOptions,
+};
 
 use std::path::Path;
 

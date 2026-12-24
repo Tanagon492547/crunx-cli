@@ -63,6 +63,7 @@ async fn spawn_test_server(
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         },
     );
@@ -262,6 +263,7 @@ async fn session_login_expiry_and_logout_lifecycle() {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         },
     );

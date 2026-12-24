@@ -19,6 +19,8 @@ pub struct StatsQuery {
     #[serde(default)]
     pub leaderboard: bool,
     #[serde(default)]
+    pub models: bool,
+    #[serde(default)]
     pub all: bool,
 }
 
@@ -67,6 +69,14 @@ pub async fn get_stats(
         .queue
         .get_model_precision(scope, query.since_ms)
         .unwrap_or_default();
+    let model_benchmarks = if query.models {
+        state
+            .queue
+            .get_model_benchmarks(scope, query.since_ms)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     (
         StatusCode::OK,
@@ -74,6 +84,7 @@ pub async fn get_stats(
             actor_stats,
             leaderboard,
             model_precision,
+            model_benchmarks,
         }),
     )
         .into_response()

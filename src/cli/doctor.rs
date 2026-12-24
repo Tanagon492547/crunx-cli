@@ -188,21 +188,35 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
     // 3b-ii. Token Budget sanity validation (default_context_tokens & max_output_tokens)
     checks.push(check_budget(&effective.machine, remote_url.is_some()));
 
-    // 3c. Host Ollama Context Window Info
+    // 3c. Host Ollama Context Window Info (only when active scan route is a Local Ollama provider)
     if remote_url.is_none() {
-        let num_ctx = effective
-            .machine
-            .providers
-            .get(&effective.machine.routing.scan)
-            .and_then(|p| p.num_ctx)
-            .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
-        checks.push(CheckItem {
-            category: "Ollama Context",
-            level: Level::Pass,
-            detail: format!(
-                "Auto-capped via Ollama /api/chat (num_ctx = {num_ctx}; no OLLAMA_CONTEXT_LENGTH env needed)"
-            ),
-        });
+        if let Ok(route) = resolve_route(&effective.machine, RoutingRole::Scan) {
+            let base = route
+                .config
+                .base_url
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:11434/v1");
+            let is_local_ollama = !route.is_cloud
+                && (route.config.num_ctx.is_some()
+                    || crate::providers::ollama::is_likely_ollama_url(base));
+            if is_local_ollama {
+                let num_ctx = route
+                    .config
+                    .num_ctx
+                    .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
+                let think_text = match route.config.think {
+                    Some(v) => format!(", think = {v}"),
+                    None => String::new(),
+                };
+                checks.push(CheckItem {
+                    category: "Ollama Context",
+                    level: Level::Pass,
+                    detail: format!(
+                        "Auto-capped via Ollama /api/chat (num_ctx = {num_ctx}{think_text}; no OLLAMA_CONTEXT_LENGTH env needed)"
+                    ),
+                });
+            }
+        }
     }
 
     // 4. Zero-Leak Reporting & Writability (UE-06)

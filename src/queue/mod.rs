@@ -157,6 +157,15 @@ impl QueueManager {
     }
 
     pub fn record_token_usage(&self, job_id: &str, stats: &TokenStats) -> Result<()> {
+        self.record_token_usage_with_model(job_id, stats, "")
+    }
+
+    pub fn record_token_usage_with_model(
+        &self,
+        job_id: &str,
+        stats: &TokenStats,
+        model: &str,
+    ) -> Result<()> {
         self.lock_conn().execute(
             "UPDATE jobs
              SET raw_context_tokens = ?1,
@@ -164,8 +173,9 @@ impl QueueManager {
                  completion_tokens = ?3,
                  distill_saved_tokens = ?4,
                  provider_mode = ?5,
-                 estimated_cloud_tokens_saved = ?6
-             WHERE id = ?7",
+                 estimated_cloud_tokens_saved = ?6,
+                 model = ?7
+             WHERE id = ?8",
             params![
                 stats.raw_context_tokens as i64,
                 stats.prompt_tokens as i64,
@@ -173,6 +183,7 @@ impl QueueManager {
                 stats.distill_saved_tokens as i64,
                 stats.provider_mode,
                 stats.estimated_cloud_tokens_saved as i64,
+                model.trim(),
                 job_id
             ],
         )?;

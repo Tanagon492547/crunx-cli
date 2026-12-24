@@ -23,6 +23,7 @@ pub struct FeedbackOptions {
     pub list: bool,
     pub delete_id: Option<i64>,
     pub export: bool,
+    pub merge_dir: Option<PathBuf>,
     pub out: Option<PathBuf>,
     pub include_names: bool,
     pub all: bool,
@@ -41,6 +42,15 @@ pub async fn execute(opts: FeedbackOptions) -> Result<()> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if let Some(ref merge_dir) = opts.merge_dir {
+        return crate::cli::feedback_merge::execute_merge(
+            merge_dir,
+            opts.out,
+            &project_root,
+            opts.quiet,
+        );
+    }
 
     if opts.export {
         return crate::cli::feedback_export::execute_export(

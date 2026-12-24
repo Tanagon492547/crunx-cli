@@ -33,7 +33,9 @@ use crate::reporters::fs_guard::{ensure_safe_reports_dir, write_isolated_report}
 use crate::reporters::markdown::MarkdownReporter;
 use crate::reporters::model::{Finding, FindingCategory, FindingSource, Severity};
 use crate::reporters::Reporter;
-use crate::scanners::{filter_static_findings, run_enabled_scanners_async};
+use crate::scanners::{
+    filter_static_findings_with_options, run_enabled_scanners_async, StaticFilterOptions,
+};
 use crate::server::dto::{RemoteCodeNode, SubmitJobRequest};
 
 pub struct ScanOptions {
@@ -208,10 +210,22 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
     };
     let raw_static = static_batch.all_findings();
     let raw_static_len = raw_static.len();
-    let static_findings = filter_static_findings(
+    let static_fp_rules = if effective.machine.server_url.is_none() {
+        QueueManager::open(&effective.db_path, effective.machine.queue.clone())
+            .ok()
+            .and_then(|qm| qm.load_static_fp_rules(&project_id).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let static_findings = filter_static_findings_with_options(
         &project_root,
         raw_static,
-        diff_hop0_set.as_ref(),
+        &StaticFilterOptions {
+            diff_hop0_files: diff_hop0_set.as_ref(),
+            fp_ignore_paths: &effective.project.scanners.fp_ignore_paths,
+            static_fp_rules: &static_fp_rules,
+        },
     );
     if !opts.quiet && raw_static_len > static_findings.len() {
         eprintln!(

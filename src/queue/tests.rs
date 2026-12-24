@@ -397,3 +397,153 @@ fn reclaim_stale_queued_jobs_preserves_queued_job_while_another_is_running() {
     assert_eq!(after.status, JobStatus::Failed);
     assert_eq!(after.current_step, "queued_stale");
 }
+
+#[test]
+fn model_benchmarks_separate_local_vs_cloud_and_backfill_legacy_model_from_feedback() {
+    use crate::queue::feedback::FeedbackInput;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("bench.db");
+    // Simulate legacy DB missing `jobs.model`.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                target TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_step TEXT NOT NULL,
+                total_chunks INTEGER NOT NULL,
+                completed_chunks INTEGER NOT NULL DEFAULT 0,
+                report_path TEXT,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER
+            );",
+        )
+        .unwrap();
+    }
+
+    let qm = QueueManager::open(&db, QueueConfig::default()).unwrap();
+    let j_local = qm.enqueue(&req("proj-a", "alice", "src/a.ts", 2)).unwrap().ticket().job_id.clone();
+    let j_cloud = qm.enqueue(&req("proj-a", "alice", "src/b.ts", 2)).unwrap().ticket().job_id.clone();
+    let j_legacy = qm.enqueue(&req("proj-a", "bob", "src/c.ts", 1)).unwrap().ticket().job_id.clone();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    qm.record_token_usage_with_model(
+        &j_local,
+        &crate::reporters::model::TokenStats {
+            raw_context_tokens: 5000,
+            prompt_tokens: 2000,
+            completion_tokens: 600,
+            distill_saved_tokens: 3000,
+            provider_mode: "local".to_string(),
+            estimated_cloud_tokens_saved: 5600,
+        },
+        "qwen4:35b-a3b",
+    )
+    .unwrap();
+    qm.mark_completed(&j_local, None).unwrap();
+
+    qm.record_token_usage_with_model(
+        &j_cloud,
+        &crate::reporters::model::TokenStats {
+            raw_context_tokens: 5000,
+            prompt_tokens: 2100,
+            completion_tokens: 700,
+            distill_saved_tokens: 2900,
+            provider_mode: "cloud".to_string(),
+            estimated_cloud_tokens_saved: 0,
+        },
+        "qwen/qwen4-35b-a3b",
+    )
+    .unwrap();
+    qm.mark_completed(&j_cloud, None).unwrap();
+
+    // Legacy job has empty `jobs.model`, backfilled via feedback.model.
+    qm.record_token_usage(
+        &j_legacy,
+        &crate::reporters::model::TokenStats {
+            raw_context_tokens: 4000,
+            prompt_tokens: 1500,
+            completion_tokens: 400,
+            distill_saved_tokens: 2500,
+            provider_mode: "cloud".to_string(),
+            estimated_cloud_tokens_saved: 0,
+        },
+    )
+    .unwrap();
+    qm.mark_completed(&j_legacy, None).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE jobs SET started_at = ?1, finished_at = ?2 WHERE id = ?3",
+            rusqlite::params![now - 10_000, now, j_local],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE jobs SET started_at = ?1, finished_at = ?2 WHERE id = ?3",
+            rusqlite::params![now - 4_000, now, j_cloud],
+        )
+        .unwrap();
+    }
+
+    for (job, model, verdict) in [
+        (&j_local, "qwen4:35b-a3b", "valid"),
+        (&j_local, "qwen4:35b-a3b", "valid"),
+        (&j_local, "qwen4:35b-a3b", "fp"),
+        (&j_cloud, "qwen/qwen4-35b-a3b", "valid"),
+        (&j_legacy, "legacy-model", "valid"),
+        (&j_legacy, "static:gitleaks", "fp"),
+    ] {
+        qm.record_feedback(&FeedbackInput {
+            project_id: "proj-a".to_string(),
+            job_id: Some(job.clone()),
+            finding_id: "SEC-001".to_string(),
+            model: Some(model.to_string()),
+            actor: "alice".to_string(),
+            verdict: verdict.to_string(),
+            pattern_key: "test-pat".to_string(),
+            reason: "check".to_string(),
+            scope: "project".to_string(),
+        })
+        .unwrap();
+    }
+
+    let rows = qm.get_model_benchmarks(Some("proj-a"), None).unwrap();
+    let local_row = rows
+        .iter()
+        .find(|r| r.model == "qwen4:35b-a3b" && r.provider_mode == "local")
+        .expect("local row");
+    assert_eq!(local_row.runs, 1);
+    assert!((local_row.avg_duration_sec - 10.0).abs() < 0.05);
+    assert_eq!(local_row.valid_count, 2);
+    assert_eq!(local_row.fp_count, 1);
+    assert!((local_row.precision_pct.unwrap() - 66.666).abs() < 0.1);
+
+    let cloud_row = rows
+        .iter()
+        .find(|r| r.model == "qwen/qwen4-35b-a3b" && r.provider_mode == "cloud")
+        .expect("cloud row");
+    assert_eq!(cloud_row.runs, 1);
+    assert!((cloud_row.avg_duration_sec - 4.0).abs() < 0.05);
+    assert_eq!(cloud_row.valid_count, 1);
+    assert!((cloud_row.precision_pct.unwrap() - 100.0).abs() < 0.01);
+
+    let legacy_row = rows
+        .iter()
+        .find(|r| r.model == "legacy-model" && r.provider_mode == "cloud")
+        .expect("legacy backfilled row");
+    assert_eq!(legacy_row.runs, 1);
+    assert_eq!(legacy_row.valid_count, 1);
+
+    let static_row = rows
+        .iter()
+        .find(|r| r.model == "static:gitleaks" && r.provider_mode == "static")
+        .expect("static bucket row");
+    assert_eq!(static_row.fp_count, 1);
+}

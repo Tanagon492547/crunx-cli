@@ -3,7 +3,9 @@ pub mod batch;
 pub mod doctor;
 pub mod feedback;
 pub mod feedback_export;
+pub mod feedback_merge;
 pub mod hints;
+pub mod hook;
 pub mod init;
 pub mod model;
 pub mod model_connect;
@@ -263,7 +265,11 @@ pub enum Commands {
         #[arg(long)]
         export: bool,
 
-        /// Optional output path for --export (defaults to ~/.crux/exports/crux-feedback-YYYYMMDD-HHMMSS.json)
+        /// Merge and triage multiple exported `crux-feedback-*.json` bundles from a directory
+        #[arg(long, value_name = "DIR")]
+        merge: Option<PathBuf>,
+
+        /// Optional output path for --export or --merge (defaults to ~/.crux/exports/crux-feedback-YYYYMMDD-HHMMSS.json)
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
 
@@ -301,6 +307,10 @@ pub enum Commands {
         #[arg(long)]
         leaderboard: bool,
 
+        /// Show Local vs Cloud model benchmark table (runs, latency, tokens, precision)
+        #[arg(long)]
+        models: bool,
+
         /// Time window: 7, 30, positive integer days, or 'all'
         #[arg(long, default_value = "30")]
         days: String,
@@ -308,6 +318,12 @@ pub enum Commands {
         /// Aggregate stats across all projects
         #[arg(long)]
         all: bool,
+    },
+
+    /// Manage the non-destructive Git pre-push hook (`crux hook install|uninstall|status`)
+    Hook {
+        #[command(subcommand)]
+        action: hook::HookAction,
     },
 
     /// Start the self-hosted Team HTTP daemon
@@ -402,6 +418,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             list,
             delete,
             export,
+            merge,
             out,
             include_names,
             all,
@@ -417,6 +434,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 list,
                 delete_id: delete,
                 export,
+                merge_dir: merge,
                 out,
                 include_names,
                 all,
@@ -441,12 +459,14 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Stats {
             me,
             leaderboard,
+            models,
             days,
             all,
         } => {
             stats::execute(stats::StatsOptions {
                 me,
                 leaderboard,
+                models,
                 days,
                 all,
                 quiet: cli.quiet,
@@ -454,6 +474,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 root: cli.root,
             })
             .await?;
+        }
+        Commands::Hook { action } => {
+            hook::execute(action, cli.quiet, cli.root).await?;
         }
         Commands::Serve {
             host,
@@ -505,9 +528,14 @@ mod tests {
             &["crux", "feedback", "--delete", "1"],
             &["crux", "feedback", "--export"],
             &["crux", "feedback", "--export", "--all", "--out", "C:/tmp/diag.json", "--include-names"],
+            &["crux", "feedback", "--merge", "C:/tmp/exports"],
             &["crux", "feedback", "SEC-001", "--verdict", "fp", "--reason", "Parameterized"],
             &["crux", "report", "latest", "--format", "json"],
             &["crux", "stats", "--leaderboard", "--days", "7", "--all"],
+            &["crux", "stats", "--models", "--all"],
+            &["crux", "hook", "install"],
+            &["crux", "hook", "uninstall"],
+            &["crux", "hook", "status"],
             &["crux", "serve", "--host", "127.0.0.1", "--port", "9000", "--ephemeral"],
             &["crux", "--quiet", "--actor", "athen", "mcp"],
         ];

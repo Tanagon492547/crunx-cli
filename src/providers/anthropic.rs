@@ -197,6 +197,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
 
@@ -236,6 +237,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
         assert!(AnthropicProvider::from_config("claude_none", &no_env_cfg).is_err());
@@ -248,6 +250,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
         assert!(AnthropicProvider::from_config("claude_unset", &unset_cfg).is_err());

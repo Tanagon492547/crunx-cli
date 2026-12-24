@@ -41,6 +41,63 @@ pub fn compute_enclosing_guard_cap(context_budget_tokens: usize) -> EnclosingGua
 }
 
 
+pub(super) const MAX_GUARD_FULL_BODY_LINES: usize = 80;
+pub(super) const MAX_GUARD_FULL_BODY_TOKENS: usize = 450;
+
+pub(super) fn is_tier0_guard_file(path: &Path) -> bool {
+    enclosing_guard_tier(path) == Some(0)
+}
+
+/// For Hop 1 enclosing Tier-0 guards, keeps short files in full (so AI never inverts
+/// default-deny logic), and prepends a deterministic behavior summary on longer skeletons.
+pub(super) fn extract_guard_node_content(path: &Path, raw: &str) -> (String, bool) {
+    if is_tier0_guard_file(path) {
+        let line_count = raw.lines().count();
+        let token_count = estimate_tokens(raw);
+        if line_count <= MAX_GUARD_FULL_BODY_LINES && token_count <= MAX_GUARD_FULL_BODY_TOKENS {
+            return (raw.to_string(), false);
+        }
+        let skel = extract_skeleton(path, raw);
+        let summary = summarize_guard_behavior(raw);
+        return (format!("// [CRUX Guard Behavior: {summary}]\n{skel}"), true);
+    }
+    (extract_skeleton(path, raw), true)
+}
+
+fn summarize_guard_behavior(source: &str) -> String {
+    let lower = source.to_ascii_lowercase();
+    let default_deny = [
+        "forbiddenexception",
+        "unauthorizedexception",
+        "status(403)",
+        "status(401)",
+        "return false",
+        "throw new",
+        "nextresponse.redirect",
+        "httpexception",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    let checks_auth = [
+        "roles",
+        "permission",
+        "jwt",
+        "session",
+        "token",
+        "reflector",
+        "canactivate",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+
+    match (default_deny, checks_auth) {
+        (true, true) => "default-deny (throws 401/403 or returns false); checks roles/auth".to_string(),
+        (true, false) => "default-deny (throws 401/403, redirects, or returns false)".to_string(),
+        (false, true) => "checks roles/auth/session".to_string(),
+        (false, false) => "auth/guard keywords detected".to_string(),
+    }
+}
+
 pub fn format_enclosing_overflow_block(lines: &[String]) -> String {
     if lines.is_empty() {
         return String::new();
@@ -133,7 +190,8 @@ pub(super) fn discover_enclosing_guards(
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let skel_tokens = estimate_tokens(&extract_skeleton(&path, &raw));
+        let (preview_text, _) = extract_guard_node_content(&path, &raw);
+        let skel_tokens = estimate_tokens(&preview_text);
 
         if skeleton_paths.len() < cap.max_files
             && (used_tokens + skel_tokens <= cap.max_tokens || skeleton_paths.is_empty())
@@ -168,6 +226,8 @@ fn enclosing_guard_tier(path: &Path) -> Option<u8> {
             | "middleware.js"
             | "middleware.mts"
             | "middleware.mjs"
+            | "proxy.ts"
+            | "proxy.js"
             | "hooks.server.ts"
             | "hooks.server.js"
             | "auth.ts"
@@ -190,8 +250,6 @@ fn enclosing_guard_tier(path: &Path) -> Option<u8> {
             | "layout.js"
             | "layout.vue"
             | "layout.svelte"
-            | "proxy.ts"
-            | "proxy.js"
     ) {
         return Some(1);
     }

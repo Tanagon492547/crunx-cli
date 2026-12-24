@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     completion_tokens            INTEGER NOT NULL DEFAULT 0,
     distill_saved_tokens         INTEGER NOT NULL DEFAULT 0,
     provider_mode                TEXT NOT NULL DEFAULT 'local',
-    estimated_cloud_tokens_saved INTEGER NOT NULL DEFAULT 0
+    estimated_cloud_tokens_saved INTEGER NOT NULL DEFAULT 0,
+    model                        TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_fifo
@@ -126,6 +127,7 @@ fn ensure_token_ledger_columns(conn: &Connection) -> Result<()> {
         ("distill_saved_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("provider_mode", "TEXT NOT NULL DEFAULT 'local'"),
         ("estimated_cloud_tokens_saved", "INTEGER NOT NULL DEFAULT 0"),
+        ("model", "TEXT NOT NULL DEFAULT ''"),
     ];
 
     for (name, definition) in columns {

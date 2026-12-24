@@ -57,10 +57,15 @@ pub(super) fn spawn_background_scan(job: BackgroundScanJob) {
         } else {
             None
         };
-        let static_findings = crate::scanners::filter_static_findings(
+        let static_fp_rules = qm.load_static_fp_rules(&job.project_id).unwrap_or_default();
+        let static_findings = crate::scanners::filter_static_findings_with_options(
             &job.project_root,
             raw_static,
-            diff_hop0_set.as_ref(),
+            &crate::scanners::StaticFilterOptions {
+                diff_hop0_files: diff_hop0_set.as_ref(),
+                fp_ignore_paths: &job.effective.project.scanners.fp_ignore_paths,
+                static_fp_rules: &static_fp_rules,
+            },
         );
 
         let remote_url = job

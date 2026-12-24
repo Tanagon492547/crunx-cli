@@ -15,7 +15,7 @@ use crate::core::imports::resolve_local_imports;
 use crate::core::redactor::Redactor;
 use crate::core::skeleton::extract_skeleton;
 use diff::discover_hop0_files;
-use enclosing::discover_enclosing_guards;
+use enclosing::{discover_enclosing_guards, extract_guard_node_content};
 
 pub(super) const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub(super) const MAX_ENCLOSING_SKELETON_FILES: usize = 6;
@@ -104,6 +104,7 @@ pub fn build_dependency_graph_with_budget(
 
     let max_hops = project_cfg.graph.max_hops;
     let mut enclosing_overflow = Vec::new();
+    let mut enclosing_set: HashSet<PathBuf> = HashSet::new();
     if max_hops >= 1 {
         let hop0_list: Vec<PathBuf> = visited.iter().cloned().collect();
         let cap = compute_enclosing_guard_cap(context_budget_tokens);
@@ -111,6 +112,7 @@ pub fn build_dependency_graph_with_budget(
             discover_enclosing_guards(&hop0_list, &canonical_root, &project_cfg.graph.ignore, cap);
         enclosing_overflow = overflow;
         for guard_path in enclosing_paths {
+            enclosing_set.insert(guard_path.clone());
             if visited.insert(guard_path.clone()) {
                 queue.push_back((guard_path, 1usize));
             }
@@ -152,11 +154,12 @@ pub fn build_dependency_graph_with_budget(
         }
 
         raw_code_tokens += estimate_tokens(&raw_source);
-        let is_skeleton = hop > 0;
-        let selected_text = if is_skeleton {
-            extract_skeleton(&abs_path, &raw_source)
+        let (selected_text, is_skeleton) = if hop == 0 {
+            (raw_source, false)
+        } else if enclosing_set.contains(&abs_path) {
+            extract_guard_node_content(&abs_path, &raw_source)
         } else {
-            raw_source
+            (extract_skeleton(&abs_path, &raw_source), true)
         };
 
         let redacted = redactor.redact(&selected_text);
@@ -250,9 +253,9 @@ mod tests {
         let dep_src = format!(
             "pub struct Token {{ pub value: String }}\n\npub fn verify(t: &Token) -> bool {{\n{dep_body}    !t.value.is_empty()\n}}\n"
         );
-        let entry_src = "use crate::auth::verify;\n\npub fn handler() -> bool { true }\n";
+        let entry_src = "use crate::verifier_helper::verify;\n\npub fn handler() -> bool { true }\n";
 
-        fs::write(src.join("auth.rs"), &dep_src).unwrap();
+        fs::write(src.join("verifier_helper.rs"), &dep_src).unwrap();
         fs::write(src.join("main.rs"), entry_src).unwrap();
 
         let cfg = ProjectConfig::default();
@@ -404,5 +407,40 @@ mod tests {
                 max_overflow_lines: 24,
             }
         );
+    }
+
+    #[test]
+    fn preserves_short_tier0_guard_body_and_summarizes_long_guard_and_promotes_proxy() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mod_dir = root.join("src/admin");
+        fs::create_dir_all(&mod_dir).unwrap();
+        let short_guard = "export class RolesGuard {\n  canActivate(ctx: any) {\n    if (!ctx.roles) throw new ForbiddenException('denied');\n    return true;\n  }\n}\n";
+        fs::write(mod_dir.join("roles.guard.ts"), short_guard).unwrap();
+        let filler = "    // filler line\n".repeat(90);
+        let long_guard = format!(
+            "export class AuthGuard {{\n  canActivate(ctx: any) {{\n{filler}    if (!ctx.token) return false;\n    throw new UnauthorizedException('no token');\n  }}\n}}\n"
+        );
+        fs::write(root.join("src/auth.guard.ts"), &long_guard).unwrap();
+        fs::write(root.join("src/proxy.ts"), "export function proxy(req: any) { return req; }\n").unwrap();
+        fs::write(root.join("src/layout.tsx"), "export default function Layout({ children }: any) { return children; }\n").unwrap();
+        let target = mod_dir.join("admin.controller.ts");
+        fs::write(&target, "export function listUsers() { return []; }\n").unwrap();
+
+        let graph = build_dependency_graph(root, Some(&target), false, &ProjectConfig::default()).unwrap();
+        let roles = graph.nodes.iter().find(|n| n.rel_path.ends_with("roles.guard.ts")).unwrap();
+        assert_eq!(roles.hop, 1);
+        assert!(!roles.is_skeleton);
+        assert!(roles.content.contains("ForbiddenException"));
+
+        let auth = graph.nodes.iter().find(|n| n.rel_path.ends_with("auth.guard.ts")).unwrap();
+        assert_eq!(auth.hop, 1);
+        assert!(auth.is_skeleton);
+        assert!(auth.content.contains("[CRUX Guard Behavior: default-deny"));
+
+        // Tier-0 proxy.ts must appear before Tier-1 layout.tsx.
+        let proxy_idx = graph.nodes.iter().position(|n| n.rel_path.ends_with("proxy.ts")).unwrap();
+        let layout_idx = graph.nodes.iter().position(|n| n.rel_path.ends_with("layout.tsx")).unwrap();
+        assert!(proxy_idx < layout_idx);
     }
 }

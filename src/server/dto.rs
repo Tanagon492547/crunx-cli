@@ -100,6 +100,8 @@ pub struct StatsResponse {
     pub actor_stats: Option<ActorStatsRow>,
     pub leaderboard: Vec<LeaderboardRow>,
     pub model_precision: Vec<ModelPrecisionRow>,
+    #[serde(default)]
+    pub model_benchmarks: Vec<crate::queue::model::ModelBenchmarkRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

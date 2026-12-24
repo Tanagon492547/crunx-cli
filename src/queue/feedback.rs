@@ -36,6 +36,14 @@ pub struct FeedbackEntry {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticFpRule {
+    /// Lowercase scanner prefix: "gitleaks" | "osv" | "semgrep"
+    pub scanner_prefix: String,
+    /// Normalized lowercase pattern key (exact file path or `<file>::<rule_id>`)
+    pub pattern_key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelPrecisionRow {
     pub model: String,
@@ -263,6 +271,57 @@ impl QueueManager {
             None => conn.execute("DELETE FROM feedback WHERE id = ?1", params![id])?,
         };
         Ok(changed > 0)
+    }
+
+    /// Loads exact static scanner false-positive rules (`GITLEAKS-*`, `OSV-*`, `SEMGREP-*`)
+    /// so repeated noise findings marked `fp` can be suppressed deterministically without
+    /// risking suppression of unseen secrets in new files.
+    pub fn load_static_fp_rules(&self, project_id: &str) -> Result<Vec<StaticFpRule>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT UPPER(TRIM(finding_id)), LOWER(TRIM(pattern_key))
+             FROM feedback
+             WHERE verdict = 'fp'
+               AND (project_id = ?1 OR scope = 'global')
+               AND (
+                   UPPER(TRIM(finding_id)) LIKE 'GITLEAKS-%'
+                   OR UPPER(TRIM(finding_id)) LIKE 'OSV-%'
+                   OR UPPER(TRIM(finding_id)) LIKE 'SEMGREP-%'
+               )
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut seen = std::collections::HashSet::new();
+        let mut rules = Vec::new();
+        for row in rows.flatten() {
+            let (finding_id_upper, raw_key) = row;
+            let prefix = if finding_id_upper.starts_with("GITLEAKS-") {
+                "gitleaks"
+            } else if finding_id_upper.starts_with("OSV-") {
+                "osv"
+            } else if finding_id_upper.starts_with("SEMGREP-") {
+                "semgrep"
+            } else {
+                continue;
+            };
+            let normalized = raw_key
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            if normalized.is_empty() {
+                continue;
+            }
+            let dedupe = (prefix.to_string(), normalized.clone());
+            if seen.insert(dedupe) {
+                rules.push(StaticFpRule {
+                    scanner_prefix: prefix.to_string(),
+                    pattern_key: normalized,
+                });
+            }
+        }
+        Ok(rules)
     }
 }
 

@@ -19,6 +19,7 @@ pub struct OpenAiCompatProvider {
     model: String,
     api_key: Option<String>,
     num_ctx: Option<usize>,
+    think: Option<bool>,
     client: Client,
     structured_output_supported: AtomicBool,
 }
@@ -71,6 +72,8 @@ struct OllamaChatRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
     options: OllamaOptions,
 }
 
@@ -93,6 +96,7 @@ struct OllamaChatResponse {
 #[derive(Deserialize)]
 struct OllamaReply {
     content: Option<String>,
+    thinking: Option<String>,
 }
 
 impl OpenAiCompatProvider {
@@ -114,6 +118,7 @@ impl OpenAiCompatProvider {
             model: cfg.model.clone(),
             api_key,
             num_ctx: cfg.num_ctx,
+            think: cfg.think,
             client,
             structured_output_supported: AtomicBool::new(true),
         })
@@ -139,24 +144,51 @@ impl OpenAiCompatProvider {
     }
 
     async fn send_ollama_chat(&self, req: &LlmRequest) -> Result<LlmResponse> {
-        match self.send_ollama_chat_with_format(req, req.json_schema.as_ref()).await {
-            Ok(resp) => Ok(resp),
+        let initial_format = if self.structured_output_supported.load(Ordering::Relaxed) {
+            req.json_schema.as_ref()
+        } else {
+            None
+        };
+
+        let (resp, has_thinking) = match self.send_ollama_chat_with_format(req, initial_format).await {
+            Ok((resp, has_thinking)) => {
+                if initial_format.is_some() && resp.content.trim().is_empty() && has_thinking {
+                    let retry = self.send_ollama_chat_with_format(req, None).await?;
+                    self.structured_output_supported.store(false, Ordering::Relaxed);
+                    retry
+                } else {
+                    (resp, has_thinking)
+                }
+            }
             Err(err)
-                if req.json_schema.is_some()
+                if initial_format.is_some()
                     && (err.to_string().contains("HTTP 400")
                         || err.to_string().contains("HTTP 422")) =>
             {
-                self.send_ollama_chat_with_format(req, None).await
+                let retry = self.send_ollama_chat_with_format(req, None).await?;
+                self.structured_output_supported.store(false, Ordering::Relaxed);
+                retry
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
+        };
+
+        if resp.content.trim().is_empty() && resp.truncated && has_thinking {
+            bail!(
+                "Ollama reasoning model '{}' exhausted max_output_tokens ({}) during thinking before producing JSON output (max_output_tokens_exceeded) — raise `[budget].max_output_tokens` (e.g. 8192) or set `think = false` on provider '{}'",
+                self.model,
+                req.max_output_tokens,
+                self.name
+            );
         }
+
+        Ok(resp)
     }
 
     async fn send_ollama_chat_with_format(
         &self,
         req: &LlmRequest,
         format: Option<&serde_json::Value>,
-    ) -> Result<LlmResponse> {
+    ) -> Result<(LlmResponse, bool)> {
         let url = format!("{}/api/chat", derive_ollama_root(&self.base_url));
         let effective_num_ctx = self.num_ctx.unwrap_or(DEFAULT_OLLAMA_NUM_CTX).max(2048);
         let payload = OllamaChatRequest {
@@ -173,6 +205,7 @@ impl OpenAiCompatProvider {
             ],
             stream: false,
             format,
+            think: self.think,
             options: OllamaOptions {
                 num_ctx: effective_num_ctx,
                 num_predict: req.max_output_tokens,
@@ -209,14 +242,23 @@ impl OpenAiCompatProvider {
             .await
             .context("Failed to parse Ollama /api/chat JSON response")?;
         let truncated = parsed.done_reason.as_deref() == Some("length");
-        let content = parsed.message.and_then(|m| m.content).unwrap_or_default();
-        Ok(LlmResponse {
-            content,
-            prompt_tokens: parsed.prompt_eval_count,
-            completion_tokens: parsed.eval_count,
-            model: parsed.model.unwrap_or_else(|| self.model.clone()),
-            truncated,
-        })
+        let (content, has_thinking) = match parsed.message {
+            Some(m) => {
+                let has_t = m.thinking.as_deref().is_some_and(|s| !s.trim().is_empty());
+                (m.content.unwrap_or_default(), has_t)
+            }
+            None => (String::new(), false),
+        };
+        Ok((
+            LlmResponse {
+                content,
+                prompt_tokens: parsed.prompt_eval_count,
+                completion_tokens: parsed.eval_count,
+                model: parsed.model.unwrap_or_else(|| self.model.clone()),
+                truncated,
+            },
+            has_thinking,
+        ))
     }
 
     async fn send_openai_chat(&self, req: &LlmRequest) -> Result<LlmResponse> {
@@ -401,6 +443,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
 
@@ -451,6 +494,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: Some(8192),
+            think: None,
             api_key: None,
         };
 
@@ -512,6 +556,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: Some(8192),
+            think: None,
             api_key: None,
         };
 
@@ -578,6 +623,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
 
@@ -624,6 +670,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
         let provider = OpenAiCompatProvider::from_config("psu_ai", &cfg).unwrap();
@@ -683,6 +730,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
         let provider = OpenAiCompatProvider::from_config("psu_ai", &cfg).unwrap();
@@ -701,5 +749,127 @@ mod tests {
         assert!(!r3.contains("response_format"));
         assert!(!resp1.truncated);
         assert!(!resp2.truncated);
+    }
+
+    #[tokio::test]
+    async fn ollama_serializes_think_false_and_retries_without_format_on_empty_thinking_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            // 1. With format + think:false -> empty content, non-empty thinking triggers retry.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let n1 = s1.read(&mut buf).await.unwrap_or(0);
+            let req1 = String::from_utf8_lossy(&buf[..n1]).to_string();
+            let b1 = r#"{"model":"qwen4:35b-a3b","message":{"content":"","thinking":"Let me analyze..."},"done_reason":"stop"}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b1.len(),
+                b1
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+
+            // 2. Retry without format -> returns valid JSON content & caches false.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap_or(0);
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_string();
+            let b2 = r#"{"model":"qwen4:35b-a3b","message":{"content":"{\"findings\":[]}","thinking":"done"},"done_reason":"stop","prompt_eval_count":50,"eval_count":15}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b2.len(),
+                b2
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+
+            // 3. Subsequent chunk omits format directly.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let n3 = s3.read(&mut buf).await.unwrap_or(0);
+            let req3 = String::from_utf8_lossy(&buf[..n3]).to_string();
+            s3.write_all(r2.as_bytes()).await.unwrap();
+
+            (req1, req2, req3)
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen4:35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: Some(16384),
+            think: Some(false),
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("local_qwen4", &cfg).unwrap();
+        let req = LlmRequest {
+            system_prompt: "You are CRUX.".to_string(),
+            user_prompt: "Scan code.".to_string(),
+            max_output_tokens: 8192,
+            temperature: 0.1,
+            json_schema: Some(serde_json::json!({"type": "object"})),
+        };
+        let resp1 = provider.complete(&req).await.unwrap();
+        let resp2 = provider.complete(&req).await.unwrap();
+        let (req1, req2, req3) = server.await.unwrap();
+
+        assert!(req1.contains("\"think\":false"));
+        assert!(req1.contains("\"format\":"));
+        assert!(!req2.contains("\"format\":"));
+        assert!(!req3.contains("\"format\":"));
+        assert_eq!(resp1.content, "{\"findings\":[]}");
+        assert_eq!(resp2.content, "{\"findings\":[]}");
+    }
+
+    #[tokio::test]
+    async fn ollama_reports_thinking_exhausted_max_output_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"model":"qwen4:35b-a3b","message":{"content":"","thinking":"still reasoning..."},"done_reason":"length","eval_count":2048}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen4:35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: Some(16384),
+            think: Some(true),
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("local_qwen4", &cfg).unwrap();
+        let err = provider
+            .complete(&LlmRequest {
+                system_prompt: "You are CRUX.".to_string(),
+                user_prompt: "Scan code.".to_string(),
+                max_output_tokens: 2048,
+                temperature: 0.1,
+                json_schema: Some(serde_json::json!({"type": "object"})),
+            })
+            .await
+            .expect_err("expected thinking-exhausted error");
+        server.await.unwrap();
+
+        assert_eq!(
+            crate::cli::hints::classify_provider_error(&err),
+            "max_output_tokens_exceeded"
+        );
+        assert!(crate::cli::hints::recovery_hint(&format!("{err}")).contains("think = false"));
     }
 }

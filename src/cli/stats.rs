@@ -9,11 +9,13 @@ use crate::config::load_effective_for_root;
 use crate::config::machine::resolve_client_token;
 use crate::identity::{compute_project_id, resolve_actor};
 use crate::queue::feedback::ModelPrecisionRow;
+use crate::queue::model::ModelBenchmarkRow;
 use crate::queue::QueueManager;
 
 pub struct StatsOptions {
     pub me: bool,
     pub leaderboard: bool,
+    pub models: bool,
     pub days: String,
     pub all: bool,
     pub quiet: bool,
@@ -28,7 +30,30 @@ pub async fn execute(opts: StatsOptions) -> Result<()> {
     let since_ms = parse_days_since_ms(&opts.days)?;
     let scope = if opts.all { None } else { Some(project_id.as_str()) };
     let scope_label = if opts.all { "All Projects" } else { project_id.as_str() };
-    let show_leaderboard = opts.leaderboard && !opts.me;
+    let show_leaderboard = opts.leaderboard && !opts.me && !opts.models;
+
+    if opts.models {
+        let benchmarks = if let Some(ref server_url) = effective.machine.server_url {
+            let token = resolve_client_token(&effective.machine.server)?;
+            remote::fetch_remote_stats(
+                server_url,
+                &token,
+                scope,
+                &current_actor.name,
+                since_ms,
+                false,
+                true,
+                opts.all,
+            )
+            .await?
+            .model_benchmarks
+        } else {
+            let qm = QueueManager::open(&effective.db_path, effective.machine.queue.clone())?;
+            qm.get_model_benchmarks(scope, since_ms)?
+        };
+        print_model_benchmarks(&benchmarks, scope_label, &opts.days, opts.quiet);
+        return Ok(());
+    }
 
     let (actor_stats, leaderboard, precision, show_names) =
         if let Some(ref server_url) = effective.machine.server_url {
@@ -40,6 +65,7 @@ pub async fn execute(opts: StatsOptions) -> Result<()> {
                 &current_actor.name,
                 since_ms,
                 show_leaderboard,
+                false,
                 opts.all,
             )
             .await?;
@@ -165,6 +191,71 @@ fn print_model_precision(rows: &[ModelPrecisionRow]) {
         println!(
             "  {:<24} {:>6} {:>6} {:>8} {:>9.1}%",
             r.model, r.valid_count, r.fp_count, r.wontfix_count, r.precision_pct
+        );
+    }
+}
+
+fn print_model_benchmarks(
+    rows: &[ModelBenchmarkRow],
+    scope_label: &str,
+    window: &str,
+    quiet: bool,
+) {
+    if quiet {
+        for r in rows {
+            let prec = r
+                .precision_pct
+                .map(|p| format!("{p:.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}",
+                r.model,
+                r.provider_mode,
+                r.runs,
+                r.avg_duration_sec,
+                r.avg_prompt_tokens,
+                r.avg_completion_tokens,
+                r.valid_count,
+                r.fp_count,
+                r.wontfix_count,
+                prec
+            );
+        }
+        return;
+    }
+
+    println!(
+        "{}",
+        format!("CRUX Model Benchmark ({scope_label}, window: {window})")
+            .bold()
+            .cyan()
+    );
+    if rows.is_empty() {
+        println!("  No completed scans or feedback recorded in this window yet.");
+        return;
+    }
+    println!(
+        "  {:<26} {:<7} {:>4} {:>8} {:>16} {:>6} {:>4} {:>8} {:>10}",
+        "Model", "Mode", "Runs", "Avg Sec", "Avg Tok(In/Out)", "Valid", "FP", "Wontfix", "Precision"
+    );
+    println!("  {}", "-".repeat(98));
+    for r in rows {
+        let tok_text = format!("{} / {}", r.avg_prompt_tokens, r.avg_completion_tokens);
+        let prec_text = r
+            .precision_pct
+            .map(|p| format!("{p:>9.1}%"))
+            .unwrap_or_else(|| format!("{:>10}", "-"));
+        println!(
+            "  {:<26} {:<7} {:>4} {:>7.1}s {:>16} {:>6} {:>4} {:>8} {}",
+            r.model,
+            r.provider_mode,
+            r.runs,
+            r.avg_duration_sec,
+            tok_text,
+            r.valid_count,
+            r.fp_count,
+            r.wontfix_count,
+            prec_text
         );
     }
 }

@@ -90,6 +90,7 @@ mod tests {
                 timeout_sec: None,
                 unload_after_scan: false,
                 num_ctx: None,
+                think: None,
                 api_key: None,
             },
         );
@@ -103,6 +104,7 @@ mod tests {
                 timeout_sec: None,
                 unload_after_scan: false,
                 num_ctx: None,
+                think: None,
                 api_key: None,
             },
         );
@@ -149,6 +151,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
         let openrouter = ProviderConfig {
@@ -159,6 +162,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
         let anthropic = ProviderConfig {
@@ -169,6 +173,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
         let gemini = ProviderConfig {
@@ -179,6 +184,7 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: None,
+            think: None,
             api_key: None,
         };
 

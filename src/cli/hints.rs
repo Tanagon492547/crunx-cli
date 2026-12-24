@@ -37,7 +37,9 @@ fn is_context_length_error(lower: &str) -> bool {
 /// Shared actionable recovery hints (Reuse >= 2: `main.rs` CLI and `mcp/tools.rs`).
 pub fn recovery_hint(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
-    if is_max_output_tokens_error(&lower) {
+    if lower.contains("exhausted max_output_tokens") {
+        "Reasoning model exhausted [budget].max_output_tokens during thinking. Raise `max_output_tokens` (e.g. 8192) or set `think = false` on the provider in ~/.crux/config.toml."
+    } else if is_max_output_tokens_error(&lower) {
         "Requested [budget].max_output_tokens exceeds this model's output limit. Lower `max_output_tokens` in ~/.crux/config.toml (e.g. 4096 or 8192)."
     } else if is_context_length_error(&lower) {
         "Prompt exceeded the model's context window. Lower `[budget].default_context_tokens` in ~/.crux/config.toml (e.g. 8192 or 16384), or narrow your target path."
@@ -111,5 +113,11 @@ mod tests {
         );
         assert_eq!(classify_provider_error(&ctx_err), "context_length_exceeded");
         assert!(recovery_hint(&format!("{ctx_err}")).contains("default_context_tokens"));
+
+        let think_err = anyhow::anyhow!(
+            "Ollama reasoning model 'qwen4:35b-a3b' exhausted max_output_tokens (2048) during thinking before producing JSON output (max_output_tokens_exceeded)"
+        );
+        assert_eq!(classify_provider_error(&think_err), "max_output_tokens_exceeded");
+        assert!(recovery_hint(&format!("{think_err}")).contains("think = false"));
     }
 }

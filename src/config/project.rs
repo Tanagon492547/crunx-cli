@@ -76,6 +76,7 @@ impl Default for GraphSection {
 pub struct ScannersSection {
     pub enabled: Vec<String>,
     pub redact_patterns: Vec<String>,
+    pub fp_ignore_paths: Vec<String>,
     pub cve_offline_only: bool,
 }
 
@@ -88,6 +89,7 @@ impl Default for ScannersSection {
                 "osv".to_string(),
             ],
             redact_patterns: Vec::new(),
+            fp_ignore_paths: Vec::new(),
             cve_offline_only: false,
         }
     }

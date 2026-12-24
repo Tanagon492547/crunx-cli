@@ -154,3 +154,17 @@ pub struct JobTelemetryRow {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelBenchmarkRow {
+    pub model: String,
+    pub provider_mode: String,
+    pub runs: usize,
+    pub avg_duration_sec: f64,
+    pub avg_prompt_tokens: u64,
+    pub avg_completion_tokens: u64,
+    pub valid_count: usize,
+    pub fp_count: usize,
+    pub wontfix_count: usize,
+    pub precision_pct: Option<f64>,
+}

@@ -10,6 +10,7 @@ pub async fn fetch_remote_stats(
     actor: &str,
     since_ms: Option<i64>,
     leaderboard: bool,
+    models: bool,
     all: bool,
 ) -> Result<crate::server::dto::StatsResponse> {
     let base = server_url.trim_end_matches('/');
@@ -20,6 +21,7 @@ pub async fn fetch_remote_stats(
         .query(&[
             ("actor", actor),
             ("leaderboard", if leaderboard { "true" } else { "false" }),
+            ("models", if models { "true" } else { "false" }),
             ("all", if all { "true" } else { "false" }),
         ]);
     if let Some(pid) = project_id {

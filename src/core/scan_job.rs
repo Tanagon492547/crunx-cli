@@ -164,7 +164,7 @@ pub async fn execute_scan_job(
     };
 
     if let Some(qm) = queue {
-        let _ = qm.record_token_usage(&spec.job_id, &report.token_stats);
+        let _ = qm.record_token_usage_with_model(&spec.job_id, &report.token_stats, &report.model);
         let saved_str = saved
             .as_ref()
             .map(|s| s.markdown_path.to_string_lossy().into_owned());

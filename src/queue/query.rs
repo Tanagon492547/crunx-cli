@@ -1,7 +1,9 @@
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 
-use crate::queue::model::{ActorStatsRow, JobRecord, JobTelemetryRow, LeaderboardRow};
+use crate::queue::model::{
+    ActorStatsRow, JobRecord, JobTelemetryRow, LeaderboardRow, ModelBenchmarkRow,
+};
 use crate::queue::store::row_to_job;
 use crate::queue::QueueManager;
 
@@ -226,5 +228,199 @@ impl QueueManager {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
+    }
+
+    pub fn get_model_benchmarks(
+        &self,
+        project_scope: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<ModelBenchmarkRow>> {
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct Acc {
+            runs: usize,
+            sum_duration_sec: f64,
+            sum_prompt_tokens: u64,
+            sum_completion_tokens: u64,
+            valid_count: usize,
+            fp_count: usize,
+            wontfix_count: usize,
+        }
+
+        let min_ts = since_ms.unwrap_or(0);
+        let conn = self.lock_conn();
+
+        let jobs_sql = if project_scope.is_some() {
+            "SELECT j.id,
+                    COALESCE(
+                        NULLIF(TRIM(j.model), ''),
+                        (SELECT TRIM(f.model) FROM feedback f
+                         WHERE f.job_id = j.id
+                           AND TRIM(COALESCE(f.model, '')) != ''
+                           AND LOWER(TRIM(f.model)) NOT LIKE 'static:%'
+                         LIMIT 1),
+                        'unknown'
+                    ) AS resolved_model,
+                    LOWER(COALESCE(NULLIF(TRIM(j.provider_mode), ''), 'local')) AS mode,
+                    CASE WHEN j.started_at IS NOT NULL AND j.finished_at IS NOT NULL AND j.finished_at >= j.started_at
+                         THEN (j.finished_at - j.started_at) / 1000.0
+                         ELSE 0.0 END AS duration_sec,
+                    j.prompt_tokens,
+                    j.completion_tokens
+             FROM jobs j
+             WHERE j.status = 'completed' AND j.project_id = ?1 AND j.created_at >= ?2"
+        } else {
+            "SELECT j.id,
+                    COALESCE(
+                        NULLIF(TRIM(j.model), ''),
+                        (SELECT TRIM(f.model) FROM feedback f
+                         WHERE f.job_id = j.id
+                           AND TRIM(COALESCE(f.model, '')) != ''
+                           AND LOWER(TRIM(f.model)) NOT LIKE 'static:%'
+                         LIMIT 1),
+                        'unknown'
+                    ) AS resolved_model,
+                    LOWER(COALESCE(NULLIF(TRIM(j.provider_mode), ''), 'local')) AS mode,
+                    CASE WHEN j.started_at IS NOT NULL AND j.finished_at IS NOT NULL AND j.finished_at >= j.started_at
+                         THEN (j.finished_at - j.started_at) / 1000.0
+                         ELSE 0.0 END AS duration_sec,
+                    j.prompt_tokens,
+                    j.completion_tokens
+             FROM jobs j
+             WHERE j.status = 'completed' AND j.created_at >= ?1"
+        };
+
+        let mut job_map: HashMap<String, (String, String)> = HashMap::new();
+        let mut buckets: HashMap<(String, String), Acc> = HashMap::new();
+
+        {
+            let mut stmt = conn.prepare(jobs_sql)?;
+            let map_job = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                    r.get::<_, i64>(5)?.max(0) as u64,
+                ))
+            };
+            let rows = if let Some(pid) = project_scope {
+                stmt.query_map(params![pid, min_ts], map_job)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                stmt.query_map(params![min_ts], map_job)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            for (job_id, model, mode, dur, prompt_tok, comp_tok) in rows {
+                job_map.insert(job_id, (model.clone(), mode.clone()));
+                let acc = buckets.entry((model, mode)).or_default();
+                acc.runs += 1;
+                acc.sum_duration_sec += dur.max(0.0);
+                acc.sum_prompt_tokens += prompt_tok;
+                acc.sum_completion_tokens += comp_tok;
+            }
+        }
+
+        let fb_sql = if project_scope.is_some() {
+            "SELECT job_id, COALESCE(NULLIF(TRIM(model), ''), 'unknown'), LOWER(TRIM(verdict))
+             FROM feedback
+             WHERE (project_id = ?1 OR scope = 'global') AND created_at >= ?2"
+        } else {
+            "SELECT job_id, COALESCE(NULLIF(TRIM(model), ''), 'unknown'), LOWER(TRIM(verdict))
+             FROM feedback
+             WHERE created_at >= ?1"
+        };
+
+        {
+            let mut stmt = conn.prepare(fb_sql)?;
+            let map_fb = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            };
+            let rows = if let Some(pid) = project_scope {
+                stmt.query_map(params![pid, min_ts], map_fb)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                stmt.query_map(params![min_ts], map_fb)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            for (job_id_opt, fb_model, verdict) in rows {
+                let fb_lower = fb_model.to_ascii_lowercase();
+                let key = if fb_lower.starts_with("static:") {
+                    (fb_model, "static".to_string())
+                } else if let Some((j_model, j_mode)) =
+                    job_id_opt.as_deref().and_then(|id| job_map.get(id))
+                {
+                    let resolved = if j_model != "unknown" {
+                        j_model.clone()
+                    } else {
+                        fb_model
+                    };
+                    (resolved, j_mode.clone())
+                } else {
+                    (fb_model, "unknown".to_string())
+                };
+                let acc = buckets.entry(key).or_default();
+                match verdict.as_str() {
+                    "valid" => acc.valid_count += 1,
+                    "fp" => acc.fp_count += 1,
+                    "wontfix" => acc.wontfix_count += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut out: Vec<ModelBenchmarkRow> = buckets
+            .into_iter()
+            .map(|((model, provider_mode), acc)| {
+                let (avg_duration_sec, avg_prompt_tokens, avg_completion_tokens) = if acc.runs > 0 {
+                    (
+                        acc.sum_duration_sec / acc.runs as f64,
+                        acc.sum_prompt_tokens / acc.runs as u64,
+                        acc.sum_completion_tokens / acc.runs as u64,
+                    )
+                } else {
+                    (0.0, 0, 0)
+                };
+                let denom = acc.valid_count + acc.fp_count;
+                let precision_pct = if denom == 0 {
+                    None
+                } else {
+                    Some((acc.valid_count as f64 / denom as f64) * 100.0)
+                };
+                ModelBenchmarkRow {
+                    model,
+                    provider_mode,
+                    runs: acc.runs,
+                    avg_duration_sec,
+                    avg_prompt_tokens,
+                    avg_completion_tokens,
+                    valid_count: acc.valid_count,
+                    fp_count: acc.fp_count,
+                    wontfix_count: acc.wontfix_count,
+                    precision_pct,
+                }
+            })
+            .collect();
+
+        out.sort_by(|a, b| {
+            let a_is_llm = a.provider_mode != "static";
+            let b_is_llm = b.provider_mode != "static";
+            b_is_llm
+                .cmp(&a_is_llm)
+                .then_with(|| (b.runs > 0).cmp(&(a.runs > 0)))
+                .then_with(|| (b.valid_count + b.fp_count).cmp(&(a.valid_count + a.fp_count)))
+                .then_with(|| b.runs.cmp(&a.runs))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+
+        Ok(out)
     }
 }
