@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod gemini;
 pub mod ollama;
+pub mod ollama_fit;
 pub mod openai_compat;
 pub mod routing;
 
@@ -30,6 +31,7 @@ pub struct LlmRequest {
     pub max_output_tokens: usize,
     pub temperature: f32,
     pub json_schema: Option<serde_json::Value>,
+    pub think_override: Option<crate::config::machine::ThinkSetting>,
 }
 
 #[derive(Debug, Clone)]

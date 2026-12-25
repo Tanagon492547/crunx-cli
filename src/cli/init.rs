@@ -24,8 +24,14 @@ pub async fn execute(
     let auto_timeout = compute_recommended_local_timeout_sec(profile.vram_total_mb);
     let auto_max_chunks = compute_recommended_max_chunks_per_job(profile.vram_total_mb);
     let (auto_ctx_budget, auto_num_ctx) = compute_recommended_context_budget(profile.vram_total_mb);
-    let installed_models = crate::providers::ollama::probe_ollama_models("http://127.0.0.1:11434/v1").await;
-    let recommended_model = pick_recommended_ollama_model(&installed_models, profile.vram_total_mb);
+    let installed_infos =
+        crate::providers::ollama::probe_ollama_model_infos("http://127.0.0.1:11434/v1").await;
+    let recommended_model = crate::providers::ollama_fit::pick_best_model_for_hardware(
+        &installed_infos,
+        profile.vram_total_mb,
+        profile.total_ram_mb,
+        auto_num_ctx,
+    );
     let config_path = default_machine_config_path()?;
     let token_path = default_server_token_path()?;
 
@@ -105,8 +111,8 @@ pub async fn execute(
         );
         if let Some(ref mdl) = recommended_model {
             println!("  Model     : {} (auto-matched from local Ollama)", mdl.green());
-        } else if !installed_models.is_empty() {
-            println!("  Ollama    : {} model(s) detected", installed_models.len());
+        } else if !installed_infos.is_empty() {
+            println!("  Ollama    : {} model(s) detected (none within safe RAM budget)", installed_infos.len());
         }
         if profile.vram_total_mb.is_some_and(|v| v <= 6_144) {
             println!(

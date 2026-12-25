@@ -81,14 +81,30 @@ Measured on an RTX 3050 Ti Laptop GPU (4 GB VRAM) using `qwen2.5-coder:7b` via l
 | Findings / Receipt Verifier | 1 × `P2` (`SEC-01`, tagged `[UNVERIFIED]` automatically) |
 | Duration | 118.5 s |
 
-#### 3. Real-World Cloud vs Local Precision (Full Repo, Anonymized)
+#### 3. Real-World Model & Resource Benchmarks (Anonymized)
 
-Measured in `v0.2.7` across two real-world repositories (Next.js + Firebase app & Go/GORM + Next.js monorepo) with `crux feedback` tracking:
+Measured across **3 real-world repositories** (Next.js + Firebase app, Go/GORM + Next.js monorepo, and NestJS + Prisma monorepo) using `crux stats --models --all` and `crux feedback`.
 
-| Model / Mode | Speed (Full Repo) | Feedback Precision | Notes |
-| :--- | :--- | :--- | :--- |
-| Local `qwen2.5-coder:7b` (4 GB VRAM) | 12–27 min | `3.8%` (1 valid / 25 FP) | Hits 4 GB VRAM spill & reasoning ceiling |
-| Cloud `qwen/qwen4-35b-a3b` (via `crux model connect`) | **151–199 s** (8–10 chunks) | **`90.2%`** (83 valid / 9 FP) | `100%` (13/13) on Next.js/Firebase + ~`88%` on Go/GORM monorepo, `0` secret leaks, `0` JSON errors |
+**Test Machine Baseline (Local Runs):** 16-core CPU, 32 GB System RAM, NVIDIA RTX 3050 Ti Laptop GPU (4 GB VRAM), Windows 11, Ollama.  
+**Total Audited Benchmark Time:** **~4h 00m** (`14,381s` across 14 audited job runs: Cloud `22m 51s` for 8 runs · Local `qwen4:35b-a3b` `2h 01m 57s` for 1 full-repo 2-batch run · Local `qwen2.5-coder:7b` `1h 34m 54s` for 4 runs).
+
+| Model (Mode) | Size / Quant | Resource Usage on Test Machine | Budget (`Ctx / Out / num_ctx`) | Total Elapsed Time (Until Done) | Feedback Precision | Key Findings |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| **`qwen/qwen4-35b-a3b`** *(Cloud API)* | Remote FP8/BF16 | **0 GB** local RAM / VRAM | `32768 / 8192` *(Cloud)* | **`22m 51s` total** (`1,370.6s`, 8 runs; avg `2m 51s` · `--diff` `45s–1m 46s` · full `2m 31s–3m 26s` · 12-chunk monorepo `8m 57s`) | **`87.4%`** *(90 valid / 13 FP / 40 wontfix across 8 runs; **100%** 13/13 on Next.js/Firebase)* | Best daily speed + precision; `0` secret leaks, `0` JSON errors |
+| **`qwen4:35b-a3b`** *(Local Ollama, 56.4B total params)* | `36 GB` (`34.4 GiB`) · `Q4_K_M` | **Exceeds 32 GB RAM → heavy SSD Swap** (~3 GB VRAM + full RAM + SSD pagefile, KV cache ~1.5–2 GB) | `16384 / 8192 / 24576` (`structured_output=false`, `think=high` default) | **`2h 01m 57s` total** (`7,316.5s` end-to-end, 1 full repo: batch 1 `1h 30m 10s` + batch 2 `31m 44s`, 20 chunks) | **`100.0%`** *(11 valid / 0 FP; ~86.5% test cases `32/37`; `2 CRUX-SKIP`)* | Proves **100% self-hosted precision parity**; requires **≥ 64 GB RAM / 48 GB VRAM** to avoid SSD swap |
+| **`qwen2.5-coder:7b`** *(Local Ollama, 7.6B)* | `4.7 GB` · `Q4_K_M` | **Spills 4 GB VRAM** → GPU + System RAM offload (~5–6 GB total) | `6144 / 2048 / 8192` | **`1h 34m 54s` total** (`5,693.6s`, 4 runs; avg `23m 43s`/run · range `6m 17s–41m 39s` · single file `1m 59s`) | **`3.8%`** *(1 valid / 25 FP / 2 wontfix)* | Too small for cross-file security reasoning; high FP rate |
+| **`qwen3:4b`** *(Local Ollama, 4.0B)* | `2.5 GB` · `Q4_K_M` | **Fits 4 GB VRAM + light RAM** (`4.2 GB` runtime, 45%/55% CPU/GPU via `ollama ps`) | `6144 / 2048 / 8192` | **`~1–3m`** (`--diff` lightweight baseline) | Baseline only | Smooth on 4 GB VRAM without SSD swap; limited deep reasoning |
+| **Static-Only (`--static-only`)** *(0-Token)* | N/A | **0 GB VRAM**, minimal CPU/RAM | `0 tokens` | **`0.2–3s` total** *(Fast Gitleaks allowlist: `211 ms` vs `79s` raw)* | Deterministic (0 AI FP) | Instant secret & CVE gate for CI / offline pre-push |
+
+#### Hardware Sizing Guide (Recommended Local vs Cloud Setup)
+
+| Machine Spec | Safe Local Model Budget (`≤ 70%` RAM) | Recommended Setup |
+| :--- | :--- | :--- |
+| **4–6 GB VRAM / 16 GB RAM** | `≤ 10 GB` (ideal `≤ 3.5 GB` for GPU) | `--static-only` + `qwen3:4b` (offline) or **Cloud API** via `crux model connect` |
+| **32 GB RAM** *(4–12 GB VRAM)* | **`≤ 22 GB`** *(leaves room for OS + KV cache)* | Local `14B–30B` models ≤ 22 GB (e.g. MoE `~19 GB` or Dense `27B` with `think="low"`) without SSD swap |
+| **≥ 64 GB RAM / Mac 64 GB+ / 48 GB VRAM** | `≥ 44 GB` | Self-hosted **`qwen4:35b-a3b`** (`Q4_K_M`, 36 GB, `num_ctx=24576`, `think="low"`) — Cloud-grade precision, 100% local |
+
+> **Tip:** Set `model = "auto"` on your local Ollama provider so CRUX automatically selects the best installed model/quant within `70%` RAM (minus OS + KV cache headroom), while skipping Apple-only `-mlx` tags on Windows/Linux. Manual model names remain allowed with a `[WARN]` if they exceed safe RAM.
 
 > **Takeaway:** CRUX's 0-token pre-filtering, receipt verifier, and secret sweep work identically for both Local and Cloud providers—use local GPU for offline/zero-cost baseline sweeps (`--static-only` or `--diff`) and route deep/full audits to a stronger model via `crux model connect` whenever available.
 
@@ -154,13 +170,14 @@ Global flags accepted before or after any subcommand: `--quiet` (`-q`), `--actor
 | `crux logout` | Revoke the active remote session and reset `server_url`. |
 | `crux doctor` | Run diagnostics: hardware, live Pre-Flight RAM/VRAM, config/secret rules, routing, **Budget** sanity (`default_context_tokens`/`max_output_tokens`), provider reachability, `UE-06` hygiene, SQLite queue, and static/CVE scanners. |
 | `crux scan [TARGET]` | Hybrid 0-token + AI scan (`--diff`, `--base <REF>`, `--spec <PATH>` repeatable, `--static-only`, `-d`/`--detach`, `--dry-run`, `--focus all\|security\|test\|perf`, `--route scan\|deep-audit\|summarize`, `--deep`, `--format md\|json`, `--ephemeral`, `--fail-on p0\|p1\|p2`). Supports Fast Daily (`--diff`), Full Scan, and 0-Token Full Sweep (`--static-only`); auto-falls back to `AGENTS.md`, `docs/plan.md`, `docs/architecture.md`, and `README.md` if default `state_files` are absent. |
-| `crux model [list \| set \| connect \| disconnect]` | Inspect/switch models or securely connect Cloud/custom AI providers (`gemini`, `claude`, `openrouter`, `openai`, `deepseek`, `custom`) using a hidden prompt (`--api-key-stdin` for CI) and owner-only `~/.crux/secrets/<ENV>.key` vault (never stored in `config.toml`). |
-| `crux feedback <FINDING_ID>` | Record (`--verdict fp\|valid\|wontfix --reason "..." [--scope project\|global] [--pattern KEY] [--model NAME]`), list (`--list`), delete (`--delete <ID> [--all]`), or export a Zero-Leak `.json` diagnostic bundle (`--export [--all] [--out <PATH>] [--include-names]`, saved outside repo under `~/.crux/exports/`) stored in SQLite. |
+| `crux model [list \| set \| connect \| disconnect]` | Inspect/switch models (shows Ollama quant/size/RAM fit; supports `model = "auto"` & `think = "low"\|false`) or securely connect Cloud/custom AI providers (`gemini`, `claude`, `openrouter`, `openai`, `deepseek`, `custom`) using a hidden prompt (`--api-key-stdin` for CI) and owner-only `~/.crux/secrets/<ENV>.key` vault. |
+| `crux feedback <FINDING_ID>` | Record (`--verdict fp\|valid\|wontfix --reason "..." [--scope project\|global] [--pattern KEY] [--model NAME]`), list (`--list`), delete (`--delete <ID> [--all]`), export a Zero-Leak `.json` diagnostic bundle (`--export [--all] [--out <PATH>] [--include-names]`), or merge/triage multiple team bundles (`--merge <DIR> [--out <PATH>]`). |
+| `crux hook <install \| uninstall \| status>` | Manage a non-destructive Git `pre-push` hook running `crux scan --diff --focus security --fail-on p0` (`CRUX_SKIP_HOOK=1` opt-out). |
 | `crux status [JOB_ID] [-f]` *(alias: `logs`)* | Inspect or stream (`-f`/`--follow`) job progress without consuming `--ephemeral` reports (`Ctrl+C` detaches without cancelling). Defaults to project's latest job. |
 | `crux queue [-a\|--all]` *(alias: `ps`)* | View strict FIFO queue (scoped to current project by default; `-a`/`--all` shows every teammate/project). |
 | `crux cancel <JOB_ID> [--all]` *(alias: `stop`)* | Cancel a queued or running job immediately (aborts the in-flight LLM request on Host and unloads Ollama RAM/VRAM via `keep_alive: 0`; `Ctrl+C` during foreground remote `crux scan` auto-cancels too; `--all` is local Host Admin override). |
 | `crux report [latest\|JOB_ID]` | Read isolated `.md` / `.json` reports (auto-fetches completed remote detached jobs, runs local Receipt Verifier, and saves locally; on-demand `.json` → `.md` conversion at 0 tokens). |
-| `crux stats` | View Token Ledger savings & Model Precision (`--me`, `--leaderboard`, `--days <N\|all>`, `--all`, local or remote Host). |
+| `crux stats` | View Token Ledger savings, Model Precision, and Local-vs-Cloud benchmark table (`--me`, `--leaderboard`, `--models`, `--days <N\|all>`, `--all`, local or remote Host). |
 | `crux serve` | Start the self-hosted Team HTTP daemon (`--host`, `--port`, `--ephemeral`; uses `~/.crux/server.token` or env `CRUX_SERVER_TOKEN`, exposes `/api/health` limits, `/api/stats`, `/api/feedback`, and `/api/jobs/{id}/cancel`). |
 | `crux mcp` | Start the async MCP server over `stdio` (5 tools including `submit_feedback`, Smart `--diff` `base`, `spec_files`, `UE-03` guard, Remote Host `server_url`, and actionable `"guidance"` in `get_scan_status`). |
 | `crux help [COMMAND]` | Show the Quick Start cheat sheet (including `--static-only`, `--spec`, `model connect`, and Docker-style aliases) or detailed flags for any subcommand. |
@@ -281,7 +298,7 @@ crux scan src/auth.rs
 
 # สแกนเฉพาะไฟล์ที่แก้ไขล่าสุด (Smart --diff: จับไฟล์แก้ค้าง + untracked + branch diff vs main/master/develop อัตโนมัติ)
 crux scan --diff
-crux scan blockcert-backend --diff --base develop
+crux scan backend --diff --base develop
 
 # สแกนโฟลเดอร์ใหญ่ (Fair Auto-Batching ซอยชุดส่งทีละรอบอัตโนมัติ แล้วรวมเป็นรายงาน .md เดียว)
 crux scan src

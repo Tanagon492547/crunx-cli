@@ -1,7 +1,11 @@
 use std::time::Duration;
 
+use anyhow::{bail, Result};
 use reqwest::Client;
 use serde_json::json;
+
+use crate::config::machine::ProviderConfig;
+use crate::providers::ollama_fit::{pick_best_model_for_hardware, provider_model_is_auto, OllamaModelInfo};
 
 pub const DEFAULT_OLLAMA_NUM_CTX: usize = 8192;
 
@@ -21,9 +25,9 @@ pub fn derive_ollama_root(base_url: &str) -> String {
     }
 }
 
-/// Probes an OpenAI-compatible or Ollama server for installed model names.
-/// Tries `GET {base_url}/models` (`data[].id`) first, then falls back to `GET {ollama_root}/api/tags` (`models[].name`).
-pub async fn probe_ollama_models(base_url: &str) -> Vec<String> {
+/// Probes Ollama `GET {root}/api/tags` for full metadata (name, size_bytes, quantization_level, parameter_size).
+/// Falls back to OpenAI-compatible `GET {base_url}/models` (with `size_bytes = 0`) when `/api/tags` is unavailable.
+pub async fn probe_ollama_model_infos(base_url: &str) -> Vec<OllamaModelInfo> {
     let Ok(client) = Client::builder()
         .timeout(Duration::from_millis(1500))
         .build()
@@ -32,14 +36,35 @@ pub async fn probe_ollama_models(base_url: &str) -> Vec<String> {
     };
 
     let base = base_url.trim().trim_end_matches('/');
-    let models_url = format!("{base}/models");
-    if let Ok(resp) = client.get(&models_url).send().await {
+    let root = derive_ollama_root(base);
+    let tags_url = format!("{root}/api/tags");
+    if let Ok(resp) = client.get(&tags_url).send().await {
         if resp.status().is_success() {
             if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
-                    let parsed: Vec<String> = arr
+                if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+                    let parsed: Vec<OllamaModelInfo> = arr
                         .iter()
-                        .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
+                        .filter_map(|m| {
+                            let name = m.get("name").and_then(|n| n.as_str())?.to_string();
+                            let size_bytes = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let details = m.get("details");
+                            let quantization_level = details
+                                .and_then(|d| d.get("quantization_level"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string);
+                            let parameter_size = details
+                                .and_then(|d| d.get("parameter_size"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string);
+                            Some(OllamaModelInfo {
+                                name,
+                                size_bytes,
+                                quantization_level,
+                                parameter_size,
+                            })
+                        })
                         .collect();
                     if !parsed.is_empty() {
                         return parsed;
@@ -49,9 +74,8 @@ pub async fn probe_ollama_models(base_url: &str) -> Vec<String> {
         }
     }
 
-    let root = derive_ollama_root(base);
-    let tags_url = format!("{root}/api/tags");
-    let Ok(resp) = client.get(&tags_url).send().await else {
+    let models_url = format!("{base}/models");
+    let Ok(resp) = client.get(&models_url).send().await else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -60,14 +84,64 @@ pub async fn probe_ollama_models(base_url: &str) -> Vec<String> {
     let Ok(body) = resp.json::<serde_json::Value>().await else {
         return Vec::new();
     };
-    body.get("models")
+    body.get("data")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .filter_map(|m| {
+                    let name = m.get("id").and_then(|n| n.as_str())?.to_string();
+                    Some(OllamaModelInfo {
+                        name,
+                        size_bytes: 0,
+                        quantization_level: None,
+                        parameter_size: None,
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Probes an OpenAI-compatible or Ollama server for installed model names.
+pub async fn probe_ollama_models(base_url: &str) -> Vec<String> {
+    probe_ollama_model_infos(base_url)
+        .await
+        .into_iter()
+        .map(|m| m.name)
+        .collect()
+}
+
+/// Resolves `model = "auto"` on an Ollama provider to the best installed RAM/VRAM-safe model.
+/// Manual model names pass through unchanged with zero network overhead.
+pub async fn resolve_auto_model_for_provider(
+    cfg: &ProviderConfig,
+    vram_total_mb: Option<u64>,
+    total_ram_mb: u64,
+) -> Result<ProviderConfig> {
+    if !provider_model_is_auto(cfg) {
+        return Ok(cfg.clone());
+    }
+    let base_url = cfg
+        .base_url
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:11434/v1");
+    let infos = probe_ollama_model_infos(base_url).await;
+    if infos.is_empty() {
+        bail!(
+            "model = \"auto\" could not reach Ollama at {base_url} or no models are installed. Start Ollama and run `ollama pull qwen3:4b`, or set an explicit model via `crux model set <MODEL>`."
+        );
+    }
+    let num_ctx = cfg.num_ctx.unwrap_or(DEFAULT_OLLAMA_NUM_CTX);
+    let Some(chosen) = pick_best_model_for_hardware(&infos, vram_total_mb, total_ram_mb, num_ctx)
+    else {
+        bail!(
+            "model = \"auto\" found no installed Ollama model fitting safe RAM budget (<= 70% of {:.1} GiB RAM). Pull a smaller model/quant or override manually via `crux model set <MODEL>`.",
+            total_ram_mb as f64 / 1024.0
+        );
+    };
+    let mut resolved = cfg.clone();
+    resolved.model = chosen;
+    Ok(resolved)
 }
 
 /// Checks if a configured model name matches any installed model (case-insensitive, handles implicit `:latest`).

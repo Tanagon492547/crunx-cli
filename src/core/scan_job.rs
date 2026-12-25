@@ -9,7 +9,7 @@ use crate::config::EffectiveConfig;
 use crate::core::distiller::DistilledBrief;
 use crate::core::graph::DependencyGraph;
 use crate::core::orchestrator::{compute_token_stats, run_hybrid_scan, OrchestratorInput};
-use crate::providers::routing::{build_provider_for_role, RoutingRole};
+use crate::providers::routing::RoutingRole;
 use crate::queue::QueueManager;
 use crate::reporters::fs_guard::{write_isolated_report, SavedReportPaths};
 use crate::reporters::markdown::MarkdownReporter;
@@ -59,7 +59,13 @@ pub async fn execute_scan_job(
         qm.acquire_turn(&spec.job_id, &guard, timeout).await?;
     }
 
-    let (provider_key, is_cloud, provider) = match build_provider_for_role(&effective.machine, spec.route) {
+    let (provider_key, is_cloud, resolved_model_name, provider) = match prepare_provider_for_scan(
+        &effective.machine,
+        spec.route,
+        spec.quiet,
+    )
+    .await
+    {
         Ok(res) => res,
         Err(err) => {
             if let Some(qm) = queue {
@@ -111,11 +117,11 @@ pub async fn execute_scan_job(
     .await
     {
         Ok(out) => {
-            maybe_unload_ollama(effective, &provider_key).await;
+            maybe_unload_ollama(effective, &provider_key, &resolved_model_name).await;
             out
         }
         Err(err) => {
-            maybe_unload_ollama(effective, &provider_key).await;
+            maybe_unload_ollama(effective, &provider_key, &resolved_model_name).await;
             if let Some(qm) = queue {
                 let reason = crate::cli::hints::classify_provider_error(&err);
                 let _ = qm.mark_failed(&spec.job_id, reason);
@@ -178,7 +184,79 @@ pub async fn execute_scan_job(
     })
 }
 
-async fn maybe_unload_ollama(effective: &EffectiveConfig, provider_key: &str) {
+async fn prepare_provider_for_scan(
+    machine: &crate::config::machine::MachineConfig,
+    role: RoutingRole,
+    quiet: bool,
+) -> Result<(String, bool, String, Box<dyn crate::providers::LlmProvider>)> {
+    let route = crate::providers::routing::resolve_route(machine, role)?;
+    let mut cfg = route.config.clone();
+    let is_local_ollama = !route.is_cloud
+        && cfg.provider_type == crate::config::machine::ProviderType::OpenaiCompatible;
+
+    if is_local_ollama {
+        let snap = crate::hardware::scanner::probe_live_resources();
+        if crate::providers::ollama_fit::provider_model_is_auto(&cfg) {
+            cfg = crate::providers::ollama::resolve_auto_model_for_provider(
+                &cfg,
+                snap.vram_total_mb,
+                snap.total_ram_mb,
+            )
+            .await?;
+            if !quiet {
+                eprintln!(
+                    "[crux] Auto-selected local model '{}' for {:.1}/{:.1} GiB RAM free.",
+                    cfg.model,
+                    snap.available_ram_mb as f64 / 1024.0,
+                    snap.total_ram_mb as f64 / 1024.0
+                );
+            }
+        } else if !quiet {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:11434/v1");
+            if crate::providers::ollama::is_likely_ollama_url(base) || cfg.num_ctx.is_some() {
+                let infos = crate::providers::ollama::probe_ollama_model_infos(base).await;
+                if let Some(info) = infos.iter().find(|i| {
+                    crate::providers::ollama::model_matches_installed(
+                        &cfg.model,
+                        std::slice::from_ref(&i.name),
+                    )
+                }) {
+                    let num_ctx = cfg
+                        .num_ctx
+                        .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
+                    if let crate::providers::ollama_fit::ModelFitStatus::ExceedsSafeRam {
+                        size_mb,
+                        safe_ram_mb,
+                        total_ram_mb,
+                    } = crate::providers::ollama_fit::assess_model_hardware_fit(
+                        info.size_bytes,
+                        snap.vram_total_mb,
+                        snap.total_ram_mb,
+                        num_ctx,
+                    ) {
+                        eprintln!(
+                            "[crux] Warning: model '{}' ({:.1} GiB) exceeds safe RAM ({:.1}/{:.1} GiB total, {:.1} GiB free) — running manual override (may swap to SSD).",
+                            cfg.model,
+                            size_mb as f64 / 1024.0,
+                            safe_ram_mb as f64 / 1024.0,
+                            total_ram_mb as f64 / 1024.0,
+                            snap.available_ram_mb as f64 / 1024.0
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let resolved_model_name = cfg.model.clone();
+    let provider = crate::providers::build_provider(route.provider_name, &cfg)?;
+    Ok((route.provider_name.to_string(), route.is_cloud, resolved_model_name, provider))
+}
+
+async fn maybe_unload_ollama(effective: &EffectiveConfig, provider_key: &str, model_name: &str) {
     let Some(cfg) = effective.machine.providers.get(provider_key) else {
         return;
     };
@@ -189,6 +267,6 @@ async fn maybe_unload_ollama(effective: &EffectiveConfig, provider_key: &str) {
             .base_url
             .as_deref()
             .unwrap_or("http://127.0.0.1:11434/v1");
-        let _ = crate::providers::ollama::unload_ollama_model(base_url, &cfg.model).await;
+        let _ = crate::providers::ollama::unload_ollama_model(base_url, model_name).await;
     }
 }

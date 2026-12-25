@@ -223,6 +223,7 @@ pub async fn run_hybrid_scan(
             max_output_tokens: input.max_output_tokens,
             temperature: 0.1,
             json_schema: Some(task.kind.json_schema()),
+            think_override: None,
         };
 
         let chunk_label = format!(
@@ -254,9 +255,10 @@ pub async fn run_hybrid_scan(
             Err(err) => {
                 if executed + resumed > 0 {
                     let err_kind = crate::cli::hints::classify_provider_error(&err);
+                    let short_detail = redact_and_truncate_error(&err, 120);
                     if let Some(cb) = input.on_progress {
                         cb(&format!(
-                            "{progress_label} skipped after retry ({err_kind}) — preserving partial report..."
+                            "{progress_label} skipped after retry ({err_kind}: {short_detail}) — preserving partial report..."
                         ));
                     }
                     let skip_finding = Finding {
@@ -273,9 +275,9 @@ pub async fn run_hybrid_scan(
                             task.kind.label()
                         ),
                         description: format!(
-                            "Provider error ({err_kind}): partial results preserved from completed chunks."
+                            "Provider error ({err_kind}: {short_detail}) — partial results preserved from completed chunks."
                         ),
-                        fix_suggestion: "Increase timeout_sec in ~/.crux/config.toml, use --focus security, or narrow target scope.".to_string(),
+                        fix_suggestion: "Increase timeout_sec in ~/.crux/config.toml, set think = \"low\", use --focus security, or narrow target scope.".to_string(),
                         evidence: None,
                     };
                     if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
@@ -387,12 +389,28 @@ pub async fn run_hybrid_scan(
     })
 }
 
+fn redact_and_truncate_error(err: &anyhow::Error, max_chars: usize) -> String {
+    let raw = format!("{err:#}");
+    let redacted = crate::core::redactor::Redactor::new(&[])
+        .map(|r| r.redact(&raw).text)
+        .unwrap_or(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
 async fn complete_with_retry(
     provider: &dyn LlmProvider,
     req: &LlmRequest,
     on_progress: Option<&(dyn Fn(&str) + Send + Sync)>,
     chunk_label: &str,
 ) -> Result<crate::providers::LlmResponse> {
+    let mut active_req = req.clone();
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 1..=2 {
         if let Some(cb) = on_progress {
@@ -406,7 +424,7 @@ async fn complete_with_retry(
             let started = std::time::Instant::now();
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
             ticker.tick().await;
-            let call = provider.complete(req);
+            let call = provider.complete(&active_req);
             tokio::pin!(call);
             loop {
                 tokio::select! {
@@ -417,12 +435,25 @@ async fn complete_with_retry(
                 }
             }
         } else {
-            provider.complete(req).await
+            provider.complete(&active_req).await
         };
 
         match call_res {
             Ok(resp) => return Ok(resp),
             Err(err) => {
+                if attempt == 1
+                    && active_req.think_override.is_none()
+                    && crate::cli::hints::classify_provider_error(&err) == "max_output_tokens_exceeded"
+                    && err.to_string().to_ascii_lowercase().contains("during thinking")
+                {
+                    active_req.think_override =
+                        Some(crate::config::machine::ThinkSetting::Enabled(false));
+                    if let Some(cb) = on_progress {
+                        cb(&format!(
+                            "{chunk_label} thinking exhausted output budget — retrying with think=false..."
+                        ));
+                    }
+                }
                 last_err = Some(err);
                 if attempt == 1 {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;

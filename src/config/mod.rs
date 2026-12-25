@@ -251,6 +251,56 @@ api_key_env = "sk-live-123456"
     }
 
     #[test]
+    fn validates_think_setting_and_rejects_medium() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+[providers.local_main]
+type = "openai-compatible"
+model = "auto"
+think = "low"
+"#,
+        )
+        .unwrap();
+        let cfg = load_machine_config(&path).expect("should allow think = low and model = auto");
+        assert_eq!(
+            cfg.providers["local_main"].think,
+            Some(crate::config::machine::ThinkSetting::Level("low".to_string()))
+        );
+
+        fs::write(
+            &path,
+            r#"
+[providers.local_main]
+type = "openai-compatible"
+model = "qwen4:35b-a3b"
+think = false
+"#,
+        )
+        .unwrap();
+        let cfg_bool = load_machine_config(&path).expect("should allow think = false");
+        assert_eq!(
+            cfg_bool.providers["local_main"].think,
+            Some(crate::config::machine::ThinkSetting::Enabled(false))
+        );
+
+        fs::write(
+            &path,
+            r#"
+[providers.local_main]
+type = "openai-compatible"
+model = "qwen4:35b-a3b"
+think = "medium"
+"#,
+        )
+        .unwrap();
+        let err = load_machine_config(&path).expect_err("must reject unsupported think = medium");
+        assert!(err.to_string().contains("Invalid `think` setting"));
+    }
+
+    #[test]
     fn merges_machine_and_project_configs_and_saves_cleanly() {
         let dir = tempdir().unwrap();
         let machine_path = dir.path().join("machine.toml");

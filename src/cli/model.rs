@@ -4,7 +4,6 @@ use anyhow::{bail, Result};
 use clap::Subcommand;
 use owo_colors::OwoColorize;
 
-use crate::cli::init::pick_recommended_ollama_model;
 use crate::cli::model_connect::{ConnectArgs, ConnectProviderType, ConnectRole};
 use crate::cli::remote;
 use crate::config::machine::{MachineConfig, ProviderType};
@@ -12,7 +11,10 @@ use crate::config::{
     default_machine_config_path, load_effective_for_root, load_machine_config, save_machine_config,
 };
 use crate::hardware::scanner::scan_hardware_default;
-use crate::providers::ollama::{model_matches_installed, probe_ollama_models};
+use crate::providers::ollama::{model_matches_installed, probe_ollama_model_infos, DEFAULT_OLLAMA_NUM_CTX};
+use crate::providers::ollama_fit::{
+    assess_model_hardware_fit, format_fit_summary, pick_best_model_for_hardware,
+};
 use crate::providers::routing::RoutingRole;
 
 #[derive(Debug, Subcommand)]
@@ -231,24 +233,43 @@ async fn execute_list(quiet: bool, root: Option<PathBuf>) -> Result<()> {
     }
 
     if let Some(base_url) = local_probe_url {
-        let installed = probe_ollama_models(&base_url).await;
-        if !installed.is_empty() {
-            let recommended = pick_recommended_ollama_model(&installed, hw.vram_total_mb);
+        let installed_infos = probe_ollama_model_infos(&base_url).await;
+        if !installed_infos.is_empty() {
+            let active_num_ctx = machine
+                .providers
+                .get(&machine.routing.scan)
+                .and_then(|p| p.num_ctx)
+                .unwrap_or(DEFAULT_OLLAMA_NUM_CTX);
+            let recommended = pick_best_model_for_hardware(
+                &installed_infos,
+                hw.vram_total_mb,
+                hw.total_ram_mb,
+                active_num_ctx,
+            );
             println!("  Local Ollama ({base_url}):");
-            for m in &installed {
+            for info in &installed_infos {
                 let mut tags = Vec::new();
-                if active_scan_model.is_some_and(|a| model_matches_installed(a, std::slice::from_ref(m))) {
+                if active_scan_model
+                    .is_some_and(|a| model_matches_installed(a, std::slice::from_ref(&info.name)))
+                {
                     tags.push("active");
                 }
-                if recommended.as_deref() == Some(m.as_str()) {
-                    tags.push("recommended for VRAM");
+                if recommended.as_deref() == Some(info.name.as_str()) {
+                    tags.push("recommended for RAM/VRAM");
                 }
+                let fit = assess_model_hardware_fit(
+                    info.size_bytes,
+                    hw.vram_total_mb,
+                    hw.total_ram_mb,
+                    active_num_ctx,
+                );
+                let fit_note = format_fit_summary(info, &fit);
                 let suffix = if tags.is_empty() {
                     String::new()
                 } else {
                     format!(" ({})", tags.join(", "))
                 };
-                println!("    - {m}{}", suffix.green());
+                println!("    - {} [{fit_note}]{}", info.name, suffix.green());
             }
         } else if remote_url.is_none() {
             println!("  Local Ollama : unreachable or no models installed at {base_url}");
@@ -293,26 +314,38 @@ async fn execute_set(
     }
 
     if is_openai_compat {
-        let probe_url = base_url.unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
-        let installed = probe_ollama_models(&probe_url).await;
-        if !quiet {
-            if installed.is_empty() {
+        if trimmed_model.eq_ignore_ascii_case("auto") {
+            if !quiet {
                 println!(
-                    "  Note        : local LLM server is currently offline; skipped live model verification."
+                    "  {} CRUX will auto-select the best installed Ollama model fitting safe RAM/VRAM budget at scan time.",
+                    "Auto Mode   :".cyan().bold()
                 );
-            } else if model_matches_installed(trimmed_model, &installed) {
-                println!(
-                    "  {} '{}' is installed on {probe_url}.",
-                    "Verified    :".green().bold(),
-                    trimmed_model
-                );
-            } else {
-                println!(
-                    "  {} model '{}' was not found on {probe_url}. Run `ollama pull {}` before scanning.",
-                    "Warning     :".yellow().bold(),
-                    trimmed_model,
-                    trimmed_model
-                );
+            }
+        } else {
+            let probe_url = base_url.unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+            let installed = probe_ollama_model_infos(&probe_url).await;
+            if !quiet {
+                if installed.is_empty() {
+                    println!(
+                        "  Note        : local LLM server is currently offline; skipped live model verification."
+                    );
+                } else if let Some(found) = installed
+                    .iter()
+                    .find(|i| model_matches_installed(trimmed_model, std::slice::from_ref(&i.name)))
+                {
+                    println!(
+                        "  {} '{}' is installed on {probe_url}.",
+                        "Verified    :".green().bold(),
+                        found.name
+                    );
+                } else {
+                    println!(
+                        "  {} model '{}' was not found on {probe_url}. Run `ollama pull {}` before scanning.",
+                        "Warning     :".yellow().bold(),
+                        trimmed_model,
+                        trimmed_model
+                    );
+                }
             }
         }
     }
@@ -381,6 +414,7 @@ mod tests {
                 unload_after_scan: true,
                 num_ctx: None,
                 think: None,
+                structured_output: None,
                 api_key: None,
             },
         );

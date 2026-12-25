@@ -230,6 +230,7 @@ fn apply_connect_config(
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         },
     );

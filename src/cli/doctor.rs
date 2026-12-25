@@ -179,7 +179,7 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
         }
     }
     for (name, pcfg) in &effective.machine.providers {
-        checks.push(check_provider(&client, name, pcfg, remote_url.is_some()).await);
+        checks.push(check_provider(&client, name, pcfg, remote_url.is_some(), &snap).await);
     }
 
     // 3b. Smart Routing validation
@@ -200,19 +200,30 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
                 && (route.config.num_ctx.is_some()
                     || crate::providers::ollama::is_likely_ollama_url(base));
             if is_local_ollama {
-                let num_ctx = route
-                    .config
-                    .num_ctx
-                    .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
+                let ctx_desc = match route.config.num_ctx {
+                    Some(n) => format!("num_ctx = {n} (shared across input + output/thinking)"),
+                    None => "num_ctx = auto (scales to prompt + max_output_tokens, min 8192, max 65536)".to_string(),
+                };
                 let think_text = match route.config.think {
-                    Some(v) => format!(", think = {v}"),
+                    Some(ref v) => format!(", think = {v}"),
                     None => String::new(),
+                };
+                let schema_text = match route.config.structured_output {
+                    Some(false) => ", structured_output = false",
+                    _ => "",
+                };
+                let think_tip = if route.config.think.is_none()
+                    && is_reasoning_model_name(&route.config.model.to_ascii_lowercase())
+                {
+                    "; tip: set think = \"low\" to avoid 8192 output exhaustion"
+                } else {
+                    ""
                 };
                 checks.push(CheckItem {
                     category: "Ollama Context",
                     level: Level::Pass,
                     detail: format!(
-                        "Auto-capped via Ollama /api/chat (num_ctx = {num_ctx}{think_text}; no OLLAMA_CONTEXT_LENGTH env needed)"
+                        "Auto-managed via Ollama /api/chat ({ctx_desc}{think_text}{schema_text}{think_tip}; no OLLAMA_CONTEXT_LENGTH env needed)"
                     ),
                 });
             }
@@ -326,6 +337,7 @@ async fn check_provider(
     name: &str,
     cfg: &ProviderConfig,
     remote_mode: bool,
+    snap: &crate::hardware::guard::ResourceSnapshot,
 ) -> CheckItem {
     // Cloud adapters (Anthropic / Gemini) strictly require `api_key_env`.
     if matches!(cfg.provider_type, ProviderType::Anthropic | ProviderType::Gemini)
@@ -389,21 +401,85 @@ async fn check_provider(
                         ),
                     };
                 }
-                let mut installed: Vec<String> = resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if installed.is_empty() {
-                    installed = crate::providers::ollama::probe_ollama_models(base).await;
+                let mut installed_infos =
+                    crate::providers::ollama::probe_ollama_model_infos(base).await;
+                if installed_infos.is_empty() {
+                    installed_infos = resp
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    let id = m.get("id").and_then(|n| n.as_str())?;
+                                    Some(crate::providers::ollama_fit::OllamaModelInfo {
+                                        name: id.to_string(),
+                                        size_bytes: 0,
+                                        quantization_level: None,
+                                        parameter_size: None,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                 }
-                if !installed.is_empty()
+                let installed: Vec<String> =
+                    installed_infos.iter().map(|i| i.name.clone()).collect();
+                let is_auto = crate::providers::ollama_fit::provider_model_is_auto(cfg);
+                let effective_num_ctx = cfg
+                    .num_ctx
+                    .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
+                let total_gib = snap.total_ram_mb as f64 / 1024.0;
+                let free_gib = snap.available_ram_mb as f64 / 1024.0;
+
+                if is_auto {
+                    if installed_infos.is_empty() {
+                        CheckItem {
+                            category: "Provider",
+                            level: Level::Warn,
+                            detail: format!(
+                                "{name} ONLINE at {base}, model=auto found no installed Ollama models"
+                            ),
+                        }
+                    } else if let Some(chosen) =
+                        crate::providers::ollama_fit::pick_best_model_for_hardware(
+                            &installed_infos,
+                            snap.vram_total_mb,
+                            snap.total_ram_mb,
+                            effective_num_ctx,
+                        )
+                    {
+                        let info = installed_infos.iter().find(|i| i.name == chosen);
+                        let meta = info
+                            .map(|i| {
+                                let fit = crate::providers::ollama_fit::assess_model_hardware_fit(
+                                    i.size_bytes,
+                                    snap.vram_total_mb,
+                                    snap.total_ram_mb,
+                                    effective_num_ctx,
+                                );
+                                format!(
+                                    "{} | host: {free_gib:.1}/{total_gib:.1} GiB RAM free",
+                                    crate::providers::ollama_fit::format_fit_summary(i, &fit)
+                                )
+                            })
+                            .unwrap_or_default();
+                        CheckItem {
+                            category: "Provider",
+                            level: Level::Pass,
+                            detail: format!("{name} ONLINE at {base} (model=auto -> {chosen}, {meta})"),
+                        }
+                    } else {
+                        CheckItem {
+                            category: "Provider",
+                            level: Level::Warn,
+                            detail: format!(
+                                "{name} ONLINE at {base}, model=auto found no model within safe RAM ({free_gib:.1}/{total_gib:.1} GiB free)"
+                            ),
+                        }
+                    }
+                } else if !installed.is_empty()
                     && !crate::providers::ollama::model_matches_installed(&cfg.model, &installed)
                 {
                     CheckItem {
@@ -414,11 +490,40 @@ async fn check_provider(
                             cfg.model, cfg.model
                         ),
                     }
-                } else if !installed.is_empty() {
-                    CheckItem {
-                        category: "Provider",
-                        level: Level::Pass,
-                        detail: format!("{name} ONLINE at {base} (model={} verified)", cfg.model),
+                } else if let Some(info) = installed_infos.iter().find(|i| {
+                    crate::providers::ollama::model_matches_installed(
+                        &cfg.model,
+                        std::slice::from_ref(&i.name),
+                    )
+                }) {
+                    if info.size_bytes > 0 && resolved_key.is_none() {
+                        let fit = crate::providers::ollama_fit::assess_model_hardware_fit(
+                            info.size_bytes,
+                            snap.vram_total_mb,
+                            snap.total_ram_mb,
+                            effective_num_ctx,
+                        );
+                        let summary =
+                            crate::providers::ollama_fit::format_fit_summary(info, &fit);
+                        let is_warn = matches!(
+                            fit,
+                            crate::providers::ollama_fit::ModelFitStatus::ExceedsSafeRam { .. }
+                        );
+                        CheckItem {
+                            category: "Provider",
+                            level: if is_warn { Level::Warn } else { Level::Pass },
+                            detail: format!(
+                                "{name} ONLINE at {base} (model={}, {summary} | host: {free_gib:.1}/{total_gib:.1} GiB RAM free{})",
+                                cfg.model,
+                                if is_warn { "; manual override allowed" } else { "" }
+                            ),
+                        }
+                    } else {
+                        CheckItem {
+                            category: "Provider",
+                            level: Level::Pass,
+                            detail: format!("{name} ONLINE at {base} (model={} verified)", cfg.model),
+                        }
                     }
                 } else {
                     CheckItem {
@@ -526,10 +631,8 @@ fn check_budget(cfg: &crate::config::machine::MachineConfig, remote_active: bool
         .unwrap_or("unknown");
     let model_lower = model_name.to_ascii_lowercase();
     let is_reasoning = is_reasoning_model_name(&model_lower);
-    let ollama_num_ctx = route
-        .as_ref()
-        .and_then(|r| r.config.num_ctx)
-        .unwrap_or(crate::providers::ollama::DEFAULT_OLLAMA_NUM_CTX);
+    let explicit_num_ctx = route.as_ref().and_then(|r| r.config.num_ctx);
+    let needed_num_ctx = ctx.saturating_add(out);
 
     let mut warnings = Vec::new();
     if ctx < 2048 {
@@ -537,10 +640,18 @@ fn check_budget(cfg: &crate::config::machine::MachineConfig, remote_active: bool
             "default_context_tokens ({ctx}) is too low — code chunks will lose context (recommend >= 6144 Local / 16384-32768 Cloud)"
         ));
     }
-    if !is_cloud && !remote_active && ctx > ollama_num_ctx {
-        warnings.push(format!(
-            "default_context_tokens ({ctx}) exceeds Ollama num_ctx ({ollama_num_ctx}) — Ollama will silently truncate prompts; lower default_context_tokens or raise num_ctx"
-        ));
+    if !is_cloud && !remote_active {
+        if let Some(explicit_ctx) = explicit_num_ctx {
+            if needed_num_ctx > explicit_ctx {
+                warnings.push(format!(
+                    "default_context_tokens ({ctx}) + max_output_tokens ({out}) = {needed_num_ctx} exceeds Ollama num_ctx ({explicit_ctx}) — raise provider num_ctx >= {needed_num_ctx} or lower budget so Ollama never truncates prompts/thinking"
+                ));
+            }
+        } else if needed_num_ctx > 65_536 {
+            warnings.push(format!(
+                "default_context_tokens ({ctx}) + max_output_tokens ({out}) = {needed_num_ctx} exceeds auto Ollama num_ctx cap (65536)"
+            ));
+        }
     }
     if ctx > 65_536 {
         warnings.push(format!(
@@ -561,9 +672,9 @@ fn check_budget(cfg: &crate::config::machine::MachineConfig, remote_active: bool
             "max_output_tokens ({out}) is very high — many providers cap output at 8192-16384"
         ));
     }
-    if !is_cloud && !remote_active && out >= ctx {
+    if !is_cloud && !remote_active && out > ctx {
         warnings.push(format!(
-            "max_output_tokens ({out}) >= default_context_tokens ({ctx}) on local model"
+            "max_output_tokens ({out}) > default_context_tokens ({ctx}) on local model"
         ));
     }
 
@@ -635,11 +746,22 @@ mod tests {
         let ok = check_budget(&cfg, false);
         assert_eq!(ok.level, Level::Pass);
 
-        // Local default_context_tokens > Ollama num_ctx (8192)
+        // Local default_context_tokens + max_output_tokens > explicit Ollama num_ctx (8192)
+        cfg.providers.get_mut("local_main").unwrap().num_ctx = Some(8192);
         cfg.budget.default_context_tokens = 16_384;
         let exceeds_ctx = check_budget(&cfg, false);
         assert_eq!(exceeds_ctx.level, Level::Warn);
         assert!(exceeds_ctx.detail.contains("exceeds Ollama num_ctx"));
+
+        // Sum-aware trap: 16384 + 8192 = 24576 > 16384 MUST warn, while num_ctx = 24576 PASSES!
+        cfg.providers.get_mut("local_main").unwrap().num_ctx = Some(16_384);
+        cfg.budget.default_context_tokens = 16_384;
+        cfg.budget.max_output_tokens = 8192;
+        let sum_trap = check_budget(&cfg, false);
+        assert_eq!(sum_trap.level, Level::Warn);
+        assert!(sum_trap.detail.contains("= 24576 exceeds Ollama num_ctx (16384)"));
+        cfg.providers.get_mut("local_main").unwrap().num_ctx = Some(24_576);
+        assert_eq!(check_budget(&cfg, false).level, Level::Pass);
 
         // Too-low context
         cfg.budget.default_context_tokens = 1024;

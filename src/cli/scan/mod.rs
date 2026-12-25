@@ -166,12 +166,35 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
 
     if !opts.quiet {
         let route_label = match resolve_route(&effective.machine, opts.route) {
-            Ok(r) => format!(
-                "{} -> {} ({})",
-                r.role.as_str(),
-                r.provider_name,
-                if r.is_cloud { "Cloud" } else { "Local" }
-            ),
+            Ok(r) => {
+                if !r.is_cloud
+                    && crate::providers::ollama_fit::provider_model_is_auto(r.config)
+                {
+                    let snap = crate::hardware::scanner::probe_live_resources();
+                    match crate::providers::ollama::resolve_auto_model_for_provider(
+                        r.config,
+                        snap.vram_total_mb,
+                        snap.total_ram_mb,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => format!(
+                            "{} -> {} (Local, auto -> {})",
+                            r.role.as_str(),
+                            r.provider_name,
+                            resolved.model
+                        ),
+                        Err(_) => format!("{} -> {} (Local, auto)", r.role.as_str(), r.provider_name),
+                    }
+                } else {
+                    format!(
+                        "{} -> {} ({})",
+                        r.role.as_str(),
+                        r.provider_name,
+                        if r.is_cloud { "Cloud" } else { "Local" }
+                    )
+                }
+            }
             Err(_) => opts.route.as_str().to_string(),
         };
         let total_est = brief.estimated_tokens + graph.total_code_tokens;

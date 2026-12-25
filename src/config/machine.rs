@@ -107,6 +107,49 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ThinkSetting {
+    Enabled(bool),
+    Level(String),
+}
+
+impl ThinkSetting {
+    /// Allowed values match Ollama's real capability levels (`bool` + `false | off | low | high | xhigh`; no `"medium"`).
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Enabled(_) => true,
+            Self::Level(s) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "false" | "off" | "low" | "high" | "xhigh"
+            ),
+        }
+    }
+
+    pub fn to_ollama_json(&self) -> serde_json::Value {
+        match self {
+            Self::Enabled(b) => serde_json::Value::Bool(*b),
+            Self::Level(s) => {
+                let lower = s.trim().to_ascii_lowercase();
+                if lower == "false" {
+                    serde_json::Value::Bool(false)
+                } else {
+                    serde_json::Value::String(lower)
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ThinkSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Enabled(b) => write!(f, "{b}"),
+            Self::Level(s) => write!(f, "\"{}\"", s.trim().to_ascii_lowercase()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(rename = "type")]
@@ -123,10 +166,14 @@ pub struct ProviderConfig {
     /// Setting this explicitly also enables Ollama native `/api/chat` on custom ports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_ctx: Option<usize>,
-    /// Optional Ollama reasoning/thinking toggle (`think: true|false` on `/api/chat`).
+    /// Optional Ollama reasoning/thinking toggle (`true`, `false`, or `"off" | "low" | "high" | "xhigh"`).
     /// Omit (`None`) to use the model's default behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub think: Option<bool>,
+    pub think: Option<ThinkSetting>,
+    /// Optional override to enable/disable provider-level structured JSON schema (`format` / `response_format`).
+    /// Omit (`None`) for automatic detection + fallback; set `false` for Cloud-identical free-form + lenient parser parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<bool>,
     /// Captured solely to reject raw secrets in config files (Rule #3).
     #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
@@ -201,6 +248,7 @@ impl Default for MachineConfig {
                 unload_after_scan: false,
                 num_ctx: None,
                 think: None,
+                structured_output: None,
                 api_key: None,
             },
         );
@@ -244,6 +292,13 @@ impl MachineConfig {
                     bail!(
                         "Security error in [providers.{}]: `api_key_env` must be an UPPER_SNAKE_CASE environment variable name (do not paste a raw API key).",
                         name
+                    );
+                }
+            }
+            if let Some(ref think) = provider.think {
+                if !think.is_valid() {
+                    bail!(
+                        "Invalid `think` setting ({think}) in [providers.{name}]: expected bool (true/false) or one of \"false\", \"off\", \"low\", \"high\", \"xhigh\"."
                     );
                 }
             }

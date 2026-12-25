@@ -480,3 +480,90 @@ fn classifies_file_roles_and_skips_test_files_for_security_focus() {
     let test_plan = plan_micro_tasks(&brief, &[], &[], &graph, ScanFocus::Test, 4096);
     assert_eq!(test_plan[0].node_indices.len(), 2);
 }
+
+struct ThinkFallbackProvider {
+    calls: AtomicUsize,
+}
+
+impl LlmProvider for ThinkFallbackProvider {
+    fn name(&self) -> &str {
+        "think-fallback"
+    }
+
+    fn model(&self) -> &str {
+        "qwen4:35b-a3b"
+    }
+
+    fn complete<'a>(&'a self, req: &'a LlmRequest) -> BoxFuture<'a, Result<LlmResponse>> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let override_val = req.think_override.clone();
+        Box::pin(async move {
+            if idx == 0 {
+                assert!(override_val.is_none());
+                Err(anyhow::anyhow!(
+                    "Ollama reasoning model 'qwen4:35b-a3b' exhausted max_output_tokens (8192) during thinking before producing JSON output (max_output_tokens_exceeded)"
+                ))
+            } else {
+                assert_eq!(
+                    override_val,
+                    Some(crate::config::machine::ThinkSetting::Enabled(false))
+                );
+                Ok(LlmResponse {
+                    content: r#"{"findings":[],"test_cases":[]}"#.to_string(),
+                    prompt_tokens: Some(120),
+                    completion_tokens: Some(20),
+                    model: "qwen4:35b-a3b".to_string(),
+                    truncated: false,
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn retries_with_think_override_false_when_thinking_exhausts_output_budget() {
+    let provider = ThinkFallbackProvider {
+        calls: AtomicUsize::new(0),
+    };
+    let brief = sample_brief();
+    let graph = sample_graph(&[100]);
+    let out = run_hybrid_scan(
+        OrchestratorInput {
+            project_root: None,
+            job_id: None,
+            brief: &brief,
+            graph: &graph,
+            static_findings: &[],
+            focus: ScanFocus::Security,
+            context_budget_tokens: 4096,
+            max_output_tokens: 8192,
+            stack_manifest_block: "",
+            learned_rules_block: "",
+            on_progress: None,
+        },
+        &provider,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert!(out.findings.iter().all(|f| f.id != "CRUX-SKIP"));
+}
+
+#[test]
+fn crux_skip_error_detail_is_redacted_and_truncated_to_120_chars() {
+    let fake_tok = format!("{}{}", "sk", "-secret1234567890abcdef");
+    let err = anyhow::anyhow!(
+        "HTTP 500 calling 192.168.1.99 with token {fake_tok}\n{}",
+        "x".repeat(200)
+    );
+    let sanitized = crate::core::orchestrator::redact_and_truncate_error(&err, 120);
+    assert!(!sanitized.contains(&fake_tok));
+    assert!(!sanitized.contains("192.168.1.99"));
+    assert!(sanitized.contains("[REDACTED:SECRET]"));
+    assert!(sanitized.contains("[REDACTED:IP]"));
+    assert!(!sanitized.contains('\n'));
+    assert!(sanitized.ends_with("..."));
+    assert!(sanitized.chars().count() <= 123);
+}

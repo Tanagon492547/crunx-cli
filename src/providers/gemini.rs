@@ -238,6 +238,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         };
 
@@ -249,6 +250,7 @@ mod tests {
                 max_output_tokens: 512,
                 temperature: 0.1,
                 json_schema: None,
+                think_override: None,
             })
             .await
             .unwrap();
@@ -279,6 +281,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         };
         assert!(GeminiProvider::from_config("gemini_none", &no_env_cfg).is_err());
@@ -292,6 +295,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         };
         assert!(GeminiProvider::from_config("gemini_unset", &unset_cfg).is_err());

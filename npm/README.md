@@ -40,10 +40,28 @@ crux report latest          # Auto-fetch completed remote report & verify locall
 crux feedback SEC-001 --verdict fp --reason "Explain why"
 crux feedback --list        # Inspect saved feedback memory
 crux feedback --delete 1    # Delete an entry by ID
+crux feedback --merge DIR   # Merge & triage multiple exported bundles
+crux stats --models --all   # Compare Local vs Cloud model precision & latency
+crux hook install           # Non-destructive Git pre-push hook
 
 # Upgraded GPU/RAM?
 crux init --rescan-hardware
 ```
+
+## Real-World Model & Resource Benchmarks (Anonymized)
+
+**Test Machine Baseline (Local Runs):** 16-core CPU, 32 GB System RAM, NVIDIA RTX 3050 Ti Laptop GPU (4 GB VRAM), Windows 11, Ollama.  
+**Total Audited Benchmark Time:** **~4h 00m** (`14,381s` across 14 audited job runs).
+
+| Model (Mode) | Size / Quant | Resource Usage (32 GB RAM / 4 GB VRAM Test Host) | Total Elapsed Time (Until Done) | Feedback Precision |
+| :--- | :--- | :--- | :--- | :---: |
+| `qwen/qwen4-35b-a3b` *(Cloud API)* | Remote FP8/BF16 | 0 GB local RAM / VRAM | `22m 51s` total (`8` runs; avg `2m 51s` · `45s` `--diff`) | **`87.4%`** (90/103; `100%` on Next.js/Firebase) |
+| `qwen4:35b-a3b` *(Local, 56.4B)* | `36 GB` (`Q4_K_M`) | Exceeds 32 GB RAM → SSD swap (needs ≥ 64 GB RAM) | `2h 01m 57s` total (`7,316.5s`, 20 chunks) | **`100.0%`** (11/11; 0 FP, 2 `CRUX-SKIP`) |
+| `qwen2.5-coder:7b` *(Local, 7.6B)* | `4.7 GB` (`Q4_K_M`) | Spills 4 GB VRAM → RAM offload | `1h 34m 54s` total (`4` runs; avg `23m 43s`) | `3.8%` (1/26) |
+| `qwen3:4b` *(Local, 4.0B)* | `2.5 GB` (`Q4_K_M`) | Fits 4 GB VRAM (`4.2 GB` runtime) | `~1–3m` (`--diff` baseline) | Baseline only |
+| `--static-only` *(0-Token)* | N/A | 0 GB VRAM | `0.2–3s` (`211 ms` Gitleaks) | Deterministic |
+
+Tip: Set `model = "auto"` (safe `≤ 70%` RAM fit, skips `-mlx` on Windows/Linux) and `think = "low"` for reasoning models (`qwen3`/`qwen4`).
 
 Run `crux help` or `crux doctor` anytime. Full documentation & security policy:
 https://github.com/Tanagon492547/crunx-cli

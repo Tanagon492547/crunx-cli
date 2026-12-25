@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::config::machine::ProviderConfig;
+use crate::config::machine::{ProviderConfig, ThinkSetting};
 use crate::providers::ollama::{
     derive_ollama_root, is_likely_ollama_url, DEFAULT_OLLAMA_NUM_CTX,
 };
@@ -19,7 +19,7 @@ pub struct OpenAiCompatProvider {
     model: String,
     api_key: Option<String>,
     num_ctx: Option<usize>,
-    think: Option<bool>,
+    think: Option<ThinkSetting>,
     client: Client,
     structured_output_supported: AtomicBool,
 }
@@ -73,7 +73,7 @@ struct OllamaChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    think: Option<bool>,
+    think: Option<serde_json::Value>,
     options: OllamaOptions,
 }
 
@@ -118,9 +118,9 @@ impl OpenAiCompatProvider {
             model: cfg.model.clone(),
             api_key,
             num_ctx: cfg.num_ctx,
-            think: cfg.think,
+            think: cfg.think.clone(),
             client,
-            structured_output_supported: AtomicBool::new(true),
+            structured_output_supported: AtomicBool::new(cfg.structured_output.unwrap_or(true)),
         })
     }
 
@@ -190,7 +190,23 @@ impl OpenAiCompatProvider {
         format: Option<&serde_json::Value>,
     ) -> Result<(LlmResponse, bool)> {
         let url = format!("{}/api/chat", derive_ollama_root(&self.base_url));
-        let effective_num_ctx = self.num_ctx.unwrap_or(DEFAULT_OLLAMA_NUM_CTX).max(2048);
+        let effective_num_ctx = match self.num_ctx {
+            Some(pinned) => pinned.max(2048),
+            None => {
+                let est_prompt = crate::core::estimate_tokens(&req.system_prompt)
+                    .saturating_add(crate::core::estimate_tokens(&req.user_prompt));
+                est_prompt
+                    .saturating_add(req.max_output_tokens)
+                    .saturating_add(512)
+                    .max(DEFAULT_OLLAMA_NUM_CTX)
+                    .min(65_536)
+            }
+        };
+        let effective_think = req
+            .think_override
+            .as_ref()
+            .or(self.think.as_ref())
+            .map(ThinkSetting::to_ollama_json);
         let payload = OllamaChatRequest {
             model: &self.model,
             messages: vec![
@@ -205,7 +221,7 @@ impl OpenAiCompatProvider {
             ],
             stream: false,
             format,
-            think: self.think,
+            think: effective_think,
             options: OllamaOptions {
                 num_ctx: effective_num_ctx,
                 num_predict: req.max_output_tokens,
@@ -444,6 +460,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         };
 
@@ -454,6 +471,7 @@ mod tests {
             max_output_tokens: 256,
             temperature: 0.1,
             json_schema: None,
+            think_override: None,
         };
 
         let resp = provider.complete(&req).await.unwrap();
@@ -495,6 +513,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: Some(8192),
             think: None,
+            structured_output: None,
             api_key: None,
         };
 
@@ -505,6 +524,7 @@ mod tests {
             max_output_tokens: 256,
             temperature: 0.1,
             json_schema: Some(serde_json::json!({ "type": "object" })),
+            think_override: None,
         };
 
         let resp = provider.complete(&req).await.unwrap();
@@ -557,6 +577,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: Some(8192),
             think: None,
+            structured_output: None,
             api_key: None,
         };
 
@@ -567,6 +588,7 @@ mod tests {
             max_output_tokens: 256,
             temperature: 0.1,
             json_schema: None,
+            think_override: None,
         };
 
         let resp = provider.complete(&req).await.unwrap();
@@ -624,6 +646,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         };
 
@@ -634,6 +657,7 @@ mod tests {
             max_output_tokens: 256,
             temperature: 0.1,
             json_schema: Some(serde_json::json!({"type": "object"})),
+            think_override: None,
         };
 
         let resp = provider.complete(&req).await.unwrap();
@@ -671,6 +695,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         };
         let provider = OpenAiCompatProvider::from_config("psu_ai", &cfg).unwrap();
@@ -681,6 +706,7 @@ mod tests {
                 max_output_tokens: 2048,
                 temperature: 0.1,
                 json_schema: None,
+                think_override: None,
             })
             .await
             .unwrap();
@@ -731,6 +757,7 @@ mod tests {
             unload_after_scan: false,
             num_ctx: None,
             think: None,
+            structured_output: None,
             api_key: None,
         };
         let provider = OpenAiCompatProvider::from_config("psu_ai", &cfg).unwrap();
@@ -740,6 +767,7 @@ mod tests {
             max_output_tokens: 256,
             temperature: 0.1,
             json_schema: Some(serde_json::json!({"type": "object"})),
+            think_override: None,
         };
         let resp1 = provider.complete(&req).await.unwrap();
         let resp2 = provider.complete(&req).await.unwrap();
@@ -799,7 +827,8 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: Some(16384),
-            think: Some(false),
+            think: Some(ThinkSetting::Enabled(false)),
+            structured_output: None,
             api_key: None,
         };
         let provider = OpenAiCompatProvider::from_config("local_qwen4", &cfg).unwrap();
@@ -809,6 +838,7 @@ mod tests {
             max_output_tokens: 8192,
             temperature: 0.1,
             json_schema: Some(serde_json::json!({"type": "object"})),
+            think_override: None,
         };
         let resp1 = provider.complete(&req).await.unwrap();
         let resp2 = provider.complete(&req).await.unwrap();
@@ -850,7 +880,8 @@ mod tests {
             timeout_sec: None,
             unload_after_scan: false,
             num_ctx: Some(16384),
-            think: Some(true),
+            think: Some(ThinkSetting::Enabled(true)),
+            structured_output: None,
             api_key: None,
         };
         let provider = OpenAiCompatProvider::from_config("local_qwen4", &cfg).unwrap();
@@ -861,6 +892,7 @@ mod tests {
                 max_output_tokens: 2048,
                 temperature: 0.1,
                 json_schema: Some(serde_json::json!({"type": "object"})),
+                think_override: None,
             })
             .await
             .expect_err("expected thinking-exhausted error");
@@ -871,5 +903,174 @@ mod tests {
             "max_output_tokens_exceeded"
         );
         assert!(crate::cli::hints::recovery_hint(&format!("{err}")).contains("think = false"));
+    }
+
+    #[tokio::test]
+    async fn ollama_auto_sizes_num_ctx_when_unpinned() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"model":"qwen4:35b-a3b","message":{"content":"{\"findings\":[]}"},"done_reason":"stop"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(reply.as_bytes()).await.unwrap();
+            req_text
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen4:35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: None,
+            think: None,
+            structured_output: None,
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("local_qwen4", &cfg).unwrap();
+        let long_prompt = "x".repeat(4000);
+        let _ = provider
+            .send_ollama_chat(&LlmRequest {
+                system_prompt: "You are CRUX.".to_string(),
+                user_prompt: long_prompt,
+                max_output_tokens: 8192,
+                temperature: 0.1,
+                json_schema: None,
+                think_override: None,
+            })
+            .await
+            .unwrap();
+        let raw = server.await.unwrap();
+        let body_start = raw.find("\r\n\r\n").unwrap() + 4;
+        let parsed: serde_json::Value = serde_json::from_str(&raw[body_start..]).unwrap();
+        let sent_num_ctx = parsed["options"]["num_ctx"].as_u64().unwrap();
+        assert!(
+            sent_num_ctx > 8192,
+            "expected auto num_ctx > 8192, got {sent_num_ctx}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_respects_structured_output_false_from_first_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"model":"qwen4:35b-a3b","message":{"content":"{\"findings\":[]}"},"done_reason":"stop"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(reply.as_bytes()).await.unwrap();
+            req_text
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen4:35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: Some(24576),
+            think: None,
+            structured_output: Some(false),
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("local_qwen4", &cfg).unwrap();
+        let resp = provider
+            .complete(&LlmRequest {
+                system_prompt: "You are CRUX.".to_string(),
+                user_prompt: "Scan code.".to_string(),
+                max_output_tokens: 8192,
+                temperature: 0.1,
+                json_schema: Some(serde_json::json!({"type": "object"})),
+                think_override: None,
+            })
+            .await
+            .unwrap();
+        let raw = server.await.unwrap();
+        assert!(!raw.contains("\"format\":"));
+        assert_eq!(resp.content, "{\"findings\":[]}");
+    }
+
+    #[tokio::test]
+    async fn ollama_serializes_think_low_and_allows_request_think_override_false() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            let body = r#"{"model":"qwen4:35b-a3b","message":{"content":"{\"findings\":[]}"},"done_reason":"stop"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let n1 = s1.read(&mut buf).await.unwrap_or(0);
+            let r1 = String::from_utf8_lossy(&buf[..n1]).to_string();
+            s1.write_all(reply.as_bytes()).await.unwrap();
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap_or(0);
+            let r2 = String::from_utf8_lossy(&buf[..n2]).to_string();
+            s2.write_all(reply.as_bytes()).await.unwrap();
+            (r1, r2)
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "qwen4:35b-a3b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: Some(24576),
+            think: Some(ThinkSetting::Level("low".to_string())),
+            structured_output: Some(false),
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("local_qwen4", &cfg).unwrap();
+        let _ = provider
+            .complete(&LlmRequest {
+                system_prompt: "You are CRUX.".to_string(),
+                user_prompt: "Scan.".to_string(),
+                max_output_tokens: 1024,
+                temperature: 0.1,
+                json_schema: None,
+                think_override: None,
+            })
+            .await
+            .unwrap();
+        let _ = provider
+            .complete(&LlmRequest {
+                system_prompt: "You are CRUX.".to_string(),
+                user_prompt: "Scan.".to_string(),
+                max_output_tokens: 1024,
+                temperature: 0.1,
+                json_schema: None,
+                think_override: Some(ThinkSetting::Enabled(false)),
+            })
+            .await
+            .unwrap();
+        let (r1, r2) = server.await.unwrap();
+        assert!(r1.contains("\"think\":\"low\""));
+        assert!(r2.contains("\"think\":false"));
     }
 }
