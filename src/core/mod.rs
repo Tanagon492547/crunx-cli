@@ -4,6 +4,7 @@ pub mod graph;
 pub mod imports;
 pub mod invariants;
 pub mod orchestrator;
+pub mod partial_report;
 pub mod redactor;
 pub mod scan_job;
 pub mod skeleton;

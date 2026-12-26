@@ -27,7 +27,16 @@ impl MicroTaskKind {
         }
     }
 
+    pub(super) fn system_prompt_with_cap(self, max_items: usize) -> String {
+        self.system_prompt()
+            .replace("AT MOST 5", &format!("AT MOST {max_items}"))
+    }
+
     pub fn json_schema(self) -> serde_json::Value {
+        self.json_schema_with_cap(5)
+    }
+
+    pub fn json_schema_with_cap(self, max_items: usize) -> serde_json::Value {
         let evidence_schema = serde_json::json!({
             "type": ["object", "null"],
             "additionalProperties": false,
@@ -47,7 +56,7 @@ impl MicroTaskKind {
                 "properties": {
                     "findings": {
                         "type": "array",
-                        "maxItems": 5,
+                        "maxItems": max_items,
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -75,7 +84,7 @@ impl MicroTaskKind {
                 "properties": {
                     "test_cases": {
                         "type": "array",
-                        "maxItems": 5,
+                        "maxItems": max_items,
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -95,6 +104,13 @@ impl MicroTaskKind {
                 "required": ["test_cases"]
             }),
         }
+    }
+}
+
+pub fn max_items_for_output_budget(kind: MicroTaskKind, max_output_tokens: usize) -> usize {
+    match kind {
+        MicroTaskKind::Security | MicroTaskKind::Perf if max_output_tokens >= 4096 => 10,
+        _ => 5,
     }
 }
 

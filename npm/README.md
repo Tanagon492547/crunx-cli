@@ -57,11 +57,22 @@ crux init --rescan-hardware
 | :--- | :--- | :--- | :--- | :---: |
 | `qwen/qwen4-35b-a3b` *(Cloud API)* | Remote FP8/BF16 | 0 GB local RAM / VRAM | `22m 51s` total (`8` runs; avg `2m 51s` · `45s` `--diff`) | **`87.4%`** (90/103; `100%` on Next.js/Firebase) |
 | `qwen4:35b-a3b` *(Local, 56.4B)* | `36 GB` (`Q4_K_M`) | Exceeds 32 GB RAM → SSD swap (needs ≥ 64 GB RAM) | `2h 01m 57s` total (`7,316.5s`, 20 chunks) | **`100.0%`** (11/11; 0 FP, 2 `CRUX-SKIP`) |
+| `qwen3.8:27b` *(Local, 27.3B Dense)* | `16.5 GiB` (`Q4_K_M`) | Fits 32 GB RAM (`91% CPU / 9% GPU`, no swap) | `4h 34m` partial (`11/20` chunks cancelled) | **`100.0%`** (5/5; ~4 skips) — use MoE instead |
 | `qwen2.5-coder:7b` *(Local, 7.6B)* | `4.7 GB` (`Q4_K_M`) | Spills 4 GB VRAM → RAM offload | `1h 34m 54s` total (`4` runs; avg `23m 43s`) | `3.8%` (1/26) |
 | `qwen3:4b` *(Local, 4.0B)* | `2.5 GB` (`Q4_K_M`) | Fits 4 GB VRAM (`4.2 GB` runtime) | `~1–3m` (`--diff` baseline) | Baseline only |
 | `--static-only` *(0-Token)* | N/A | 0 GB VRAM | `0.2–3s` (`211 ms` Gitleaks) | Deterministic |
 
-Tip: Set `model = "auto"` (safe `≤ 70%` RAM fit, skips `-mlx` on Windows/Linux) and `think = "low"` for reasoning models (`qwen3`/`qwen4`).
+### Standardized `CRUX-Bench v1` Leaderboard (CRUX `v0.3.0`)
+
+| Model | Score | Recall | P0 | Precision | Traps | CVE | Zero-Leak | Elapsed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `qwen4:35b-a3b` *(Local 36 GB MoE)* | **`100.0`** | 100% | 3/3 | 100% | 4/4 | 4/4 | PASS | `297.08s` |
+| `qwen/qwen4-35b-a3b` *(Cloud)* | **`94.6`** | 100% | 3/3 | 89% | 3/4 | 4/4 | PASS | `20.55s` |
+| `mimo-v2.6:9b-q4_K_M` *(Local 6.6 GB)* | **`94.4`** | 88% | 3/3 | 100% | 4/4 | 4/4 | PASS | `503.34s` |
+| `qwen3-coder:30b` *(Local 19 GB MoE)* | **`85.0`** | 75% | 2/3 | 75% | 4/4 | 4/4 | PASS | `249.94s` |
+
+Tip: Set `model = "auto"` (safe `≤ 70%` RAM fit, skips `-mlx` on Windows/Linux) and `think = "low"` (auto-falls back cleanly across bool-only and non-thinking models, with NDJSON streaming thinking-loop guard). On 16–32 GB RAM, **`mimo-v2.6:9b-q4_K_M`** (`6.6 GB`, `94.4/100`) is the best compact accuracy sweet spot and **`qwen3-coder:30b`** (`19 GB` MoE, `85.0/100`) is the fastest no-swap local model.  
+Benchmark your own model in 2–6 minutes with **[crunx-bench](https://github.com/Tanagon492547/crunx-bench)** (6 languages, 4 CVE ecosystems, 4 FP traps, fake `.env` zero-leak gate).
 
 Run `crux help` or `crux doctor` anytime. Full documentation & security policy:
 https://github.com/Tanagon492547/crunx-cli

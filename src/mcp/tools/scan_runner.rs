@@ -193,6 +193,7 @@ pub(super) fn spawn_background_scan(job: BackgroundScanJob) {
                 static_findings,
                 verify_root: Some(job.project_root.clone()),
                 report_root: job.project_root,
+                cancel_on_ctrl_c: false,
             },
             &job.effective,
             Some(&qm),

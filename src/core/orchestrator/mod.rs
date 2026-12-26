@@ -217,12 +217,13 @@ pub async fn run_hybrid_scan(
             code_budget,
         );
 
+        let max_items = prompt::max_items_for_output_budget(task.kind, input.max_output_tokens);
         let req = LlmRequest {
-            system_prompt: task.kind.system_prompt().to_string(),
+            system_prompt: task.kind.system_prompt_with_cap(max_items),
             user_prompt,
             max_output_tokens: input.max_output_tokens,
             temperature: 0.1,
-            json_schema: Some(task.kind.json_schema()),
+            json_schema: Some(task.kind.json_schema_with_cap(max_items)),
             think_override: None,
         };
 
@@ -281,14 +282,18 @@ pub async fn run_hybrid_scan(
                         evidence: None,
                     };
                     if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
-                        let empty = serde_json::to_string(&LlmScanPayload::default())?;
+                        let skip_payload = LlmScanPayload {
+                            findings: vec![skip_finding.clone()],
+                            test_cases: Vec::new(),
+                        };
+                        let serialized_skip = serde_json::to_string(&skip_payload)?;
                         let step = format!(
                             "skipped {} ({}/{})",
                             task.kind.label(),
                             task.chunk_index + 1,
                             plan.len()
                         );
-                        qm.save_checkpoint(job_id, task.chunk_index, &empty, &step)?;
+                        qm.save_checkpoint(job_id, task.chunk_index, &serialized_skip, &step)?;
                     }
                     ai_findings.push(skip_finding);
                     continue;

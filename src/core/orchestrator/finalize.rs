@@ -34,13 +34,26 @@ pub fn compute_token_stats(
 
 
 pub fn merge_and_dedupe_findings(static_findings: &[Finding], ai_findings: &[Finding]) -> Vec<Finding> {
-    let mut deduped: BTreeMap<(String, usize, u8), Finding> = BTreeMap::new();
+    let mut deduped: BTreeMap<(String, usize, u8, String), Finding> = BTreeMap::new();
 
     for finding in static_findings.iter().chain(ai_findings.iter()) {
+        // Keep one highest-severity representative CVE per distinct package@version in a lockfile.
+        let sub_key = if finding.source == FindingSource::Static && finding.id.starts_with("OSV-") {
+            finding
+                .evidence
+                .as_ref()
+                .and_then(|e| e.snippet.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&finding.title)
+                .to_ascii_lowercase()
+        } else {
+            String::new()
+        };
         let key = (
             finding.file.to_ascii_lowercase(),
             finding.line.unwrap_or(0) / 3,
             category_code(finding.category),
+            sub_key,
         );
 
         match deduped.get(&key) {

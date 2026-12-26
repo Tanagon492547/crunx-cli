@@ -219,6 +219,15 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
         &effective.project.graph.ignore,
     )
     .await;
+    if !opts.quiet {
+        for res in &static_batch.results {
+            if let Some(ref note) = res.note {
+                if note.starts_with("OSV.dev fallback skipped:") {
+                    eprintln!("[crux] Warning: {note}");
+                }
+            }
+        }
+    }
     let diff_hop0_set: Option<std::collections::HashSet<String>> = if opts.diff {
         Some(
             graph
@@ -599,12 +608,21 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                     static_findings: batch_static,
                     verify_root: Some(project_root.clone()),
                     report_root: project_root.clone(),
+                    cancel_on_ctrl_c: true,
                 },
                 &effective,
                 queue_opt.as_ref(),
             )
             .await?;
+            let was_interrupted = out
+                .report
+                .findings
+                .iter()
+                .any(|f| f.id == "CRUX-PARTIAL");
             batch_reports.push(out.report);
+            if was_interrupted {
+                break;
+            }
         }
 
         if total_batches == 1 {

@@ -167,6 +167,7 @@ pub async fn submit_job(
                     static_findings: req.static_findings,
                     verify_root: None, // Mode B: client verifies receipts against local disk.
                     report_root,
+                    cancel_on_ctrl_c: false,
                 },
                 &state_bg.effective,
                 Some(&state_bg.queue),

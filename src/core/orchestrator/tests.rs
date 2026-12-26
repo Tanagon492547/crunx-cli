@@ -567,3 +567,56 @@ fn crux_skip_error_detail_is_redacted_and_truncated_to_120_chars() {
     assert!(sanitized.ends_with("..."));
     assert!(sanitized.chars().count() <= 123);
 }
+
+#[test]
+fn merge_and_dedupe_keeps_distinct_osv_packages_per_lockfile() {
+    let mk_osv = |id: &str, sev: Severity, pkg: &str, cve: &str| Finding {
+        id: id.to_string(),
+        severity: sev,
+        source: FindingSource::Static,
+        category: FindingCategory::Security,
+        file: "ts-nextjs/package-lock.json".to_string(),
+        line: None,
+        title: format!("{cve} in {pkg}"),
+        description: "vuln".to_string(),
+        fix_suggestion: "upgrade".to_string(),
+        evidence: Some(crate::reporters::model::Evidence {
+            file: "ts-nextjs/package-lock.json".to_string(),
+            line_start: None,
+            line_end: None,
+            snippet: Some(pkg.to_string()),
+            rule_id: Some(cve.to_string()),
+            verified: true,
+        }),
+    };
+    let statics = vec![
+        mk_osv("OSV-001", Severity::P3, "axios@0.21.0", "GHSA-low"),
+        mk_osv("OSV-002", Severity::P1, "axios@0.21.0", "GHSA-high"),
+        mk_osv("OSV-003", Severity::P2, "lodash@4.17.15", "GHSA-proto"),
+    ];
+    let merged = merge_and_dedupe_findings(&statics, &[]);
+    assert_eq!(merged.len(), 2);
+    assert!(merged.iter().any(|f| f.title.contains("axios@0.21.0") && f.severity == Severity::P1));
+    assert!(merged.iter().any(|f| f.title.contains("lodash@4.17.15") && f.severity == Severity::P2));
+}
+
+#[test]
+fn scales_security_max_items_from_5_to_10_for_large_output_budgets() {
+    use crate::core::orchestrator::prompt::{max_items_for_output_budget, MicroTaskKind};
+
+    assert_eq!(max_items_for_output_budget(MicroTaskKind::Security, 2048), 5);
+    assert_eq!(max_items_for_output_budget(MicroTaskKind::Security, 4096), 10);
+    assert_eq!(max_items_for_output_budget(MicroTaskKind::Security, 8192), 10);
+    assert_eq!(max_items_for_output_budget(MicroTaskKind::Perf, 4096), 10);
+    assert_eq!(max_items_for_output_budget(MicroTaskKind::Test, 8192), 5);
+
+    assert!(MicroTaskKind::Security.system_prompt_with_cap(10).contains("AT MOST 10"));
+    assert_eq!(
+        MicroTaskKind::Security.json_schema_with_cap(5)["properties"]["findings"]["maxItems"],
+        5
+    );
+    assert_eq!(
+        MicroTaskKind::Security.json_schema_with_cap(10)["properties"]["findings"]["maxItems"],
+        10
+    );
+}

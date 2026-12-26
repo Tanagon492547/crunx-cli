@@ -34,6 +34,8 @@ pub struct ScanJobSpec {
     pub verify_root: Option<PathBuf>,
     /// Root path used solely for the `UE-06` safe `reports_dir` check when persisting to disk.
     pub report_root: PathBuf,
+    /// When true (local interactive CLI scan), `Ctrl+C` unloads Ollama and flushes a partial report.
+    pub cancel_on_ctrl_c: bool,
 }
 
 pub struct ScanJobOutcome {
@@ -97,25 +99,96 @@ pub async fn execute_scan_job(
         .map(|rules| crate::queue::feedback::format_learned_rules_block(&rules))
         .unwrap_or_default();
 
-    let orch = match run_hybrid_scan(
-        OrchestratorInput {
-            project_root: spec.verify_root.as_deref(),
-            job_id: Some(&spec.job_id),
-            brief: &spec.brief,
-            graph: &spec.graph,
-            static_findings: &spec.static_findings,
-            focus: spec.focus,
-            context_budget_tokens: effective.machine.budget.default_context_tokens,
-            max_output_tokens: effective.machine.budget.max_output_tokens,
-            stack_manifest_block: &stack_block,
-            learned_rules_block: &learned_block,
-            on_progress,
-        },
-        provider.as_ref(),
-        queue,
-    )
-    .await
-    {
+    let orch_input = OrchestratorInput {
+        project_root: spec.verify_root.as_deref(),
+        job_id: Some(&spec.job_id),
+        brief: &spec.brief,
+        graph: &spec.graph,
+        static_findings: &spec.static_findings,
+        focus: spec.focus,
+        context_budget_tokens: effective.machine.budget.default_context_tokens,
+        max_output_tokens: effective.machine.budget.max_output_tokens,
+        stack_manifest_block: &stack_block,
+        learned_rules_block: &learned_block,
+        on_progress,
+    };
+
+    let scan_res = if spec.cancel_on_ctrl_c {
+        let scan_fut = run_hybrid_scan(orch_input, provider.as_ref(), queue);
+        tokio::pin!(scan_fut);
+        tokio::select! {
+            res = &mut scan_fut => Some(res),
+            _ = tokio::signal::ctrl_c() => None,
+        }
+    } else {
+        Some(run_hybrid_scan(orch_input, provider.as_ref(), queue).await)
+    };
+
+    let Some(scan_outcome) = scan_res else {
+        maybe_unload_ollama(effective, &provider_key, &resolved_model_name).await;
+        let (job_rec, checkpoints) = if let Some(qm) = queue {
+            let _ = qm.cancel_job(&spec.job_id, Some(&spec.project_id));
+            let cps = qm.load_checkpoints(&spec.job_id).unwrap_or_default();
+            let j = qm.get_job(&spec.job_id).ok().flatten();
+            (j, cps)
+        } else {
+            (None, Vec::new())
+        };
+        if checkpoints.is_empty() && spec.static_findings.is_empty() {
+            anyhow::bail!(
+                "Scan '{}' cancelled by user (Ctrl+C) before any chunk completed.",
+                spec.job_id
+            );
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let fallback_job = job_rec.unwrap_or_else(|| crate::queue::model::JobRecord {
+            id: spec.job_id.clone(),
+            project_id: spec.project_id.clone(),
+            actor: spec.actor.clone(),
+            project_name: spec.project_name.clone(),
+            target: spec.target_scope.clone(),
+            status: crate::queue::model::JobStatus::Cancelled,
+            current_step: "cancelled".to_string(),
+            total_chunks: checkpoints.len().max(1),
+            completed_chunks: checkpoints.len(),
+            report_path: None,
+            created_at: now_ms,
+            started_at: Some(now_ms.saturating_sub(started.elapsed().as_millis() as i64)),
+            finished_at: Some(now_ms),
+        });
+        let mut report = crate::core::partial_report::assemble_partial_report(
+            &fallback_job,
+            &checkpoints,
+            &spec.static_findings,
+            Some(&resolved_model_name),
+            spec.verify_root.as_deref(),
+        );
+        report.token_stats.raw_context_tokens = spec.brief.raw_tokens + spec.graph.raw_code_tokens;
+        report.token_stats.provider_mode = if is_cloud { "cloud" } else { "local" }.to_string();
+        let markdown = MarkdownReporter.render(&report);
+        let saved = write_isolated_report(
+            &effective.reports_dir,
+            &spec.report_root,
+            &report,
+            &markdown,
+            spec.ephemeral,
+            effective.machine.queue.retention_days,
+        )?;
+        if !spec.quiet {
+            eprintln!(
+                "\n[crux] Interrupted (Ctrl+C) — preserved partial report ({}/{} chunks).",
+                checkpoints.len(),
+                fallback_job.total_chunks.max(checkpoints.len())
+            );
+        }
+        return Ok(ScanJobOutcome {
+            report,
+            markdown,
+            saved,
+        });
+    };
+
+    let orch = match scan_outcome {
         Ok(out) => {
             maybe_unload_ollama(effective, &provider_key, &resolved_model_name).await;
             out

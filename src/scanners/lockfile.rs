@@ -14,7 +14,7 @@ use crate::scanners::osv::{vuln_to_finding, OsvVuln};
 
 pub const DEFAULT_OSV_API_BASE: &str = "https://api.osv.dev";
 const MAX_DEPS_PER_BATCH: usize = 200;
-const OSV_TIMEOUT_SECS: u64 = 5;
+const OSV_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LockfileDep {
@@ -142,22 +142,46 @@ pub async fn query_osv_batch(
         .collect();
 
     let url = format!("{}/v1/querybatch", api_base.trim_end_matches('/'));
-    let resp = client
-        .post(&url)
-        .timeout(Duration::from_secs(OSV_TIMEOUT_SECS))
-        .json(&OsvBatchRequest { queries })
-        .send()
-        .await
-        .context("Failed to reach OSV.dev batch API")?;
+    let payload = OsvBatchRequest { queries };
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut batch_opt: Option<OsvBatchResponse> = None;
 
-    if !resp.status().is_success() {
-        anyhow::bail!("OSV API returned HTTP {}", resp.status());
+    for attempt in 1..=2 {
+        match client
+            .post(&url)
+            .timeout(Duration::from_secs(OSV_TIMEOUT_SECS))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let batch: OsvBatchResponse = resp
+                    .json()
+                    .await
+                    .context("Failed to parse OSV batch JSON response")?;
+                batch_opt = Some(batch);
+                break;
+            }
+            Ok(resp) if (resp.status().is_server_error() || resp.status().as_u16() == 429) && attempt == 1 => {
+                last_err = Some(anyhow::anyhow!("OSV API returned HTTP {}", resp.status()));
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            Ok(resp) => {
+                anyhow::bail!("OSV API returned HTTP {}", resp.status());
+            }
+            Err(err) if attempt == 1 => {
+                last_err = Some(anyhow::Error::new(err).context("Failed to reach OSV.dev batch API"));
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            Err(err) => {
+                return Err(err).context("Failed to reach OSV.dev batch API");
+            }
+        }
     }
 
-    let batch: OsvBatchResponse = resp
-        .json()
-        .await
-        .context("Failed to parse OSV batch JSON response")?;
+    let Some(batch) = batch_opt else {
+        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("OSV API request failed")));
+    };
 
     let mut findings = Vec::new();
     for (dep, item) in deps.iter().zip(batch.results.into_iter()) {
@@ -406,5 +430,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         let deps = collect_lockfile_deps_with_ignore(dir.path(), &["demo-*/**".to_string()]);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "real-pkg");
+    }
+
+    #[tokio::test]
+    async fn retries_osv_batch_once_on_503_before_succeeding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for attempt in 1..=2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let reply = if attempt == 1 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let body = r#"{"results":[{"vulns":[{"id":"GHSA-retry-0001","summary":"Recovered on retry"}]}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let deps = vec![LockfileDep {
+            lockfile: "package-lock.json".to_string(),
+            ecosystem: "npm".to_string(),
+            name: "lodash".to_string(),
+            version: "4.17.15".to_string(),
+        }];
+        let findings = query_osv_batch(&Client::new(), &format!("http://{addr}"), &deps)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence.as_ref().unwrap().rule_id.as_deref(), Some("GHSA-retry-0001"));
     }
 }

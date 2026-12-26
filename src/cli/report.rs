@@ -104,15 +104,71 @@ pub async fn execute(opts: ReportOptions) -> Result<()> {
         }
     }
 
-    let content = load_rendered_report(
+    let content = match load_rendered_report(
         &effective.reports_dir,
         &project_id,
         &actor.name,
         &opts.target,
         format,
-    )?;
+    ) {
+        Ok(rendered) => rendered,
+        Err(orig_err) => {
+            if opts.target != "latest" {
+                if let Some(partial) = load_partial_report_from_checkpoints(
+                    &effective.db_path,
+                    &effective.machine.queue,
+                    &project_id,
+                    &opts.target,
+                    &project_root,
+                    format,
+                )? {
+                    print!("{partial}");
+                    return Ok(());
+                }
+            }
+            return Err(orig_err);
+        }
+    };
     print!("{content}");
     Ok(())
+}
+
+/// Fallback when a report file does not exist on disk (e.g. cancelled or in-progress job):
+/// assembles a verified partial report directly from SQLite checkpoints (UE-02 project-scoped).
+pub(crate) fn load_partial_report_from_checkpoints(
+    db_path: &Path,
+    queue_cfg: &crate::config::machine::QueueConfig,
+    project_id: &str,
+    job_id: &str,
+    project_root: &Path,
+    format: ReportFormat,
+) -> Result<Option<String>> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let qm = crate::queue::QueueManager::open(db_path, queue_cfg.clone())?;
+    let Some(job) = qm.get_job(job_id)? else {
+        return Ok(None);
+    };
+    if job.project_id != project_id {
+        return Ok(None);
+    }
+    let checkpoints = qm.load_checkpoints(&job.id)?;
+    if checkpoints.is_empty() {
+        return Ok(None);
+    }
+    let report = crate::core::partial_report::assemble_partial_report(
+        &job,
+        &checkpoints,
+        &[],
+        None,
+        Some(project_root),
+    );
+    if format == ReportFormat::Json {
+        Ok(Some(serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(Some(MarkdownReporter.render(&report)))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -279,5 +335,57 @@ mod tests {
         assert!(md.starts_with("# CRUX Scan Report"));
         assert!(md.contains("demo-proj"));
         assert!(md.contains("1600"));
+    }
+
+    #[test]
+    fn renders_partial_report_from_sqlite_checkpoints_when_report_file_missing() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("queue.db");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("auth.rs"), "pub fn check() {}\n").unwrap();
+
+        let queue_cfg = crate::config::machine::QueueConfig::default();
+        let qm = crate::queue::QueueManager::open(&db_path, queue_cfg.clone()).unwrap();
+        let enq = qm
+            .enqueue(&crate::queue::model::NewJobRequest {
+                project_id: "proj-partial".to_string(),
+                actor: "athen".to_string(),
+                project_name: "demo".to_string(),
+                target: "auth.rs".to_string(),
+                total_chunks: 3,
+            })
+            .unwrap();
+        let jid = enq.ticket().job_id.clone();
+        let payload = crate::reporters::model::LlmScanPayload {
+            findings: vec![crate::reporters::model::Finding {
+                id: "SEC-1".to_string(),
+                severity: crate::reporters::model::Severity::P1,
+                source: crate::reporters::model::FindingSource::Ai,
+                category: crate::reporters::model::FindingCategory::Security,
+                file: "auth.rs".to_string(),
+                line: Some(1),
+                title: "Auth issue".to_string(),
+                description: "Missing check".to_string(),
+                fix_suggestion: "Add check".to_string(),
+                evidence: None,
+            }],
+            test_cases: Vec::new(),
+        };
+        qm.save_checkpoint(&jid, 0, &serde_json::to_string(&payload).unwrap(), "security (1/3)")
+            .unwrap();
+        qm.cancel_job(&jid, Some("proj-partial")).unwrap();
+
+        // Wrong project is rejected (UE-02 isolation)
+        assert!(load_partial_report_from_checkpoints(&db_path, &queue_cfg, "other-proj", &jid, &repo, ReportFormat::Md)
+            .unwrap()
+            .is_none());
+
+        let md = load_partial_report_from_checkpoints(&db_path, &queue_cfg, "proj-partial", &jid, &repo, ReportFormat::Md)
+            .unwrap()
+            .unwrap();
+        assert!(md.contains("CRUX-PARTIAL"));
+        assert!(md.contains("1/3 chunk(s) completed (cancelled)"));
+        assert!(md.contains("Auth issue"));
     }
 }

@@ -2,6 +2,7 @@ pub mod anthropic;
 pub mod gemini;
 pub mod ollama;
 pub mod ollama_fit;
+pub mod ollama_stream;
 pub mod openai_compat;
 pub mod routing;
 
