@@ -74,6 +74,9 @@ impl QueueManager {
                 PeekState::AlreadyRunning => return Ok(()),
                 PeekState::Aborted(reason) => bail!("{reason}"),
                 PeekState::HeadReady { running } => {
+                    if running > 0 {
+                        deadline = Instant::now() + timeout;
+                    }
                     // Run dynamic RAM/VRAM pre-flight OUTSIDE SQLite locks.
                     match guard.check_preflight(running) {
                         PreflightDecision::Allow => {

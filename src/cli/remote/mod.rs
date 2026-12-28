@@ -37,6 +37,12 @@ pub struct RemoteHealth {
     pub max_chunks_per_job: usize,
     pub max_request_mb: usize,
     pub context_budget_tokens: Option<usize>,
+    pub provider_timeout_sec: Option<u64>,
+    pub job_timeout_sec: Option<u64>,
+    pub num_ctx: Option<usize>,
+    pub think: Option<String>,
+    pub structured_output: Option<bool>,
+    pub max_output_tokens: Option<usize>,
 }
 
 /// Fetches server health metadata (version, active model, limits, context budget) from `GET /api/health`.
@@ -69,6 +75,27 @@ pub async fn fetch_server_health(server_url: &str) -> Option<RemoteHealth> {
             .get("context_budget_tokens")
             .and_then(|v| v.as_u64())
             .map(|v| (v as usize).max(2048)),
+        provider_timeout_sec: body
+            .get("provider_timeout_sec")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0),
+        job_timeout_sec: body
+            .get("job_timeout_sec")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0),
+        num_ctx: body
+            .get("num_ctx")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize),
+        think: body
+            .get("think")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        structured_output: body.get("structured_output").and_then(|v| v.as_bool()),
+        max_output_tokens: body
+            .get("max_output_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize),
     })
 }
 

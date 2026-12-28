@@ -90,12 +90,19 @@ pub async fn submit_and_wait(
             ticket.estimated_wait_sec,
             ticket.micro_tasks
         );
+        if ticket.position > 1 {
+            eprintln!(
+                "[crux remote] Tip: Queue has active job(s) ahead — re-run with `-d` (detached) to return immediately and fetch later via `crux report {}`.",
+                ticket.job_id
+            );
+        }
     }
 
     let started = Instant::now();
     let inactivity_limit = Duration::from_secs(timeout_sec.max(30));
     let mut last_progress = Instant::now();
     let mut last_status_kind = String::new();
+    let mut last_step = String::new();
     let mut last_completed_chunks = 0usize;
     let poll_url = format!("{base}/api/jobs/{}", ticket.job_id);
     let mut last_state = String::new();
@@ -165,8 +172,12 @@ pub async fn submit_and_wait(
             .await
             .context("Failed to parse remote job status")?;
 
-        if state.status != last_status_kind || state.completed_chunks > last_completed_chunks {
+        if state.status != last_status_kind
+            || state.current_step != last_step
+            || state.completed_chunks > last_completed_chunks
+        {
             last_status_kind = state.status.clone();
+            last_step = state.current_step.clone();
             last_completed_chunks = state.completed_chunks;
             last_progress = Instant::now();
         }

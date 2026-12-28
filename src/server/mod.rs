@@ -40,7 +40,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 }
 
 pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Result<()> {
-    let machine_cfg = load_machine_config(&default_machine_config_path()?)?;
+    let config_path = default_machine_config_path()?;
+    let machine_cfg = load_machine_config(&config_path)?;
     let hw = scan_hardware(
         machine_cfg.hardware.vram_headroom_mb,
         machine_cfg.hardware.ram_headroom_percent,
@@ -84,6 +85,7 @@ pub async fn serve(host: String, port: u16, ephemeral: bool, quiet: bool) -> Res
     let state = Arc::new(ServerState {
         expected_token,
         effective,
+        config_path: Some(config_path),
         queue: qm,
         rate_limiter,
         poll_rate_limiter,

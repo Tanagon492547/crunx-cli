@@ -143,6 +143,24 @@ pub async fn execute(quiet: bool, root: Option<PathBuf>) -> Result<()> {
                 {
                     meta.push(format!("max_chunks={c}"));
                 }
+                if let Some(n) = body
+                    .as_ref()
+                    .and_then(|b| b.get("num_ctx").and_then(|x| x.as_u64()))
+                {
+                    meta.push(format!("num_ctx={n}"));
+                }
+                if let Some(t) = body
+                    .as_ref()
+                    .and_then(|b| b.get("think").and_then(|x| x.as_str()))
+                {
+                    meta.push(format!("think={t}"));
+                }
+                if let Some(o) = body
+                    .as_ref()
+                    .and_then(|b| b.get("max_output_tokens").and_then(|x| x.as_u64()))
+                {
+                    meta.push(format!("out={o}"));
+                }
                 let meta_text = if meta.is_empty() {
                     String::new()
                 } else {

@@ -4,7 +4,9 @@ mod prompt;
 mod tests;
 
 pub use finalize::{compute_token_stats, dedupe_test_cases, finalize_findings, merge_and_dedupe_findings};
-pub use prompt::{classify_file_role, is_test_or_mock_path, MicroTaskKind};
+pub use prompt::{
+    classify_file_role, is_migration_or_generated_path, is_test_or_mock_path, MicroTaskKind,
+};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -102,16 +104,21 @@ pub fn plan_micro_tasks(
         .max(MIN_CODE_CHUNK_TOKENS);
 
     let all_indices: Vec<usize> = (0..graph.nodes.len()).collect();
-    let eligible_indices: Vec<usize> = if focus == ScanFocus::Security {
-        let non_test: Vec<usize> = all_indices
-            .iter()
-            .copied()
-            .filter(|&i| !is_test_or_mock_path(&graph.nodes[i].rel_path))
-            .collect();
-        if non_test.is_empty() { all_indices } else { non_test }
-    } else {
-        all_indices
-    };
+    let filtered: Vec<usize> = all_indices
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let path = &graph.nodes[i].rel_path;
+            if is_migration_or_generated_path(path) {
+                return false;
+            }
+            if focus == ScanFocus::Security && is_test_or_mock_path(path) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let eligible_indices = if filtered.is_empty() { all_indices } else { filtered };
 
     let node_groups = pack_node_indices_into_chunks(&graph.nodes, &eligible_indices, code_budget);
     let tasks = focus_to_tasks(focus);
@@ -250,10 +257,57 @@ pub async fn run_hybrid_scan(
             plan.len(),
             task.kind.label()
         );
-        let resp = match complete_with_retry(provider, &req, input.on_progress, &progress_label).await
+        let resp = match complete_with_retry(
+            provider,
+            &req,
+            input.on_progress,
+            &progress_label,
+            queue,
+            input.job_id,
+            &chunk_label,
+        )
+        .await
         {
             Ok(r) => r,
             Err(err) => {
+                if crate::cli::hints::classify_provider_error(&err) == "provider_timeout"
+                    && task.node_indices.len() >= 2
+                {
+                    let rescue = run_split_timeout_rescue(
+                        &input,
+                        task,
+                        &inv_block,
+                        &static_block,
+                        code_budget,
+                        plan.len(),
+                        provider,
+                        queue,
+                        &progress_label,
+                    )
+                    .await;
+                    if let Some((rescued_payload, prompt_tok, completion_tok, model, trunc_count)) =
+                        rescue
+                    {
+                        executed += 1;
+                        resolved_model = model;
+                        total_prompt_tokens += prompt_tok;
+                        total_completion_tokens += completion_tok;
+                        truncated_chunks += trunc_count;
+                        if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
+                            let serialized = serde_json::to_string(&rescued_payload)?;
+                            let step = format!(
+                                "{} ({}/{})",
+                                task.kind.label(),
+                                task.chunk_index + 1,
+                                plan.len()
+                            );
+                            qm.save_checkpoint(job_id, task.chunk_index, &serialized, &step)?;
+                        }
+                        ai_findings.extend(rescued_payload.findings);
+                        ai_tests.extend(rescued_payload.test_cases);
+                        continue;
+                    }
+                }
                 if executed + resumed > 0 {
                     let err_kind = crate::cli::hints::classify_provider_error(&err);
                     let short_detail = redact_and_truncate_error(&err, 120);
@@ -409,11 +463,165 @@ fn redact_and_truncate_error(err: &anyhow::Error, max_chars: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_split_timeout_rescue(
+    input: &OrchestratorInput<'_>,
+    task: &MicroTaskPlan,
+    inv_block: &str,
+    static_block: &str,
+    code_budget: usize,
+    total_tasks: usize,
+    provider: &dyn LlmProvider,
+    queue: Option<&QueueManager>,
+    progress_label: &str,
+) -> Option<(LlmScanPayload, usize, usize, String, usize)> {
+    let mid = task.node_indices.len() / 2;
+    let halves = [&task.node_indices[..mid], &task.node_indices[mid..]];
+    if let Some(cb) = input.on_progress {
+        cb(&format!(
+            "{progress_label} timed out — splitting {} files into 2 halves with think=false...",
+            task.node_indices.len()
+        ));
+    }
+
+    let expectation = match task.kind {
+        MicroTaskKind::Security => ScanTaskExpectation::Findings(FindingCategory::Security),
+        MicroTaskKind::Perf => ScanTaskExpectation::Findings(FindingCategory::Perf),
+        MicroTaskKind::Test => ScanTaskExpectation::TestCases,
+    };
+    let mut combined = LlmScanPayload::default();
+    let mut succeeded = 0usize;
+    let mut prompt_tok = 0usize;
+    let mut completion_tok = 0usize;
+    let mut trunc_count = 0usize;
+    let mut resolved_model = provider.model().to_string();
+
+    for (hi, half) in halves.iter().enumerate() {
+        let user_prompt = build_micro_task_prompt(
+            input.brief,
+            inv_block,
+            input.stack_manifest_block,
+            input.learned_rules_block,
+            static_block,
+            input.graph,
+            half,
+            code_budget,
+        );
+        let req = LlmRequest {
+            system_prompt: task.kind.system_prompt_with_cap(5),
+            user_prompt,
+            max_output_tokens: input.max_output_tokens,
+            temperature: 0.1,
+            json_schema: Some(task.kind.json_schema_with_cap(5)),
+            think_override: Some(crate::config::machine::ThinkSetting::Enabled(false)),
+        };
+        let step_label = format!(
+            "running {} split {}/2 ({}/{})",
+            task.kind.label(),
+            hi + 1,
+            task.chunk_index + 1,
+            total_tasks
+        );
+        if let (Some(qm), Some(job_id)) = (queue, input.job_id) {
+            let _ = qm.set_current_step(job_id, &step_label);
+        }
+        let default_file = half
+            .first()
+            .and_then(|&i| input.graph.nodes.get(i))
+            .map(|n| n.rel_path.as_str())
+            .unwrap_or("unknown");
+        let half_label = format!("{progress_label} [split {}/2]", hi + 1);
+        match call_with_heartbeat(provider, &req, input.on_progress, &half_label, queue, input.job_id, &step_label).await {
+            Ok(resp) => {
+                succeeded += 1;
+                resolved_model = resp.model;
+                prompt_tok += resp.prompt_tokens.unwrap_or(task.estimated_tokens / 2);
+                completion_tok += resp.completion_tokens.unwrap_or(0);
+                if resp.truncated {
+                    trunc_count += 1;
+                }
+                let parsed = parse_llm_scan_payload_for_task(&resp.content, default_file, expectation);
+                combined.findings.extend(parsed.findings);
+                combined.test_cases.extend(parsed.test_cases);
+            }
+            Err(sub_err) => {
+                let err_kind = crate::cli::hints::classify_provider_error(&sub_err);
+                let short_detail = redact_and_truncate_error(&sub_err, 120);
+                combined.findings.push(Finding {
+                    id: "CRUX-SKIP".to_string(),
+                    severity: crate::reporters::model::Severity::P3,
+                    source: FindingSource::Static,
+                    category: FindingCategory::Bug,
+                    file: default_file.to_string(),
+                    line: None,
+                    title: format!(
+                        "Chunk {}/{total_tasks} [{}] split {}/2 skipped",
+                        task.chunk_index + 1,
+                        task.kind.label(),
+                        hi + 1
+                    ),
+                    description: format!(
+                        "Provider error ({err_kind}: {short_detail}) — partial results preserved."
+                    ),
+                    fix_suggestion: "Increase timeout_sec in ~/.crux/config.toml or narrow target scope.".to_string(),
+                    evidence: None,
+                });
+            }
+        }
+    }
+
+    if succeeded > 0 {
+        Some((combined, prompt_tok, completion_tok, resolved_model, trunc_count))
+    } else {
+        None
+    }
+}
+
+async fn call_with_heartbeat(
+    provider: &dyn LlmProvider,
+    req: &LlmRequest,
+    on_progress: Option<&(dyn Fn(&str) + Send + Sync)>,
+    chunk_label: &str,
+    queue: Option<&QueueManager>,
+    job_id: Option<&str>,
+    step_label: &str,
+) -> Result<crate::providers::LlmResponse> {
+    if on_progress.is_none() && (queue.is_none() || job_id.is_none()) {
+        return provider.complete(req).await;
+    }
+    let started = std::time::Instant::now();
+    let mut last_step_update = started;
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+    ticker.tick().await;
+    let call = provider.complete(req);
+    tokio::pin!(call);
+    loop {
+        tokio::select! {
+            res = &mut call => break res,
+            _ = ticker.tick() => {
+                let elapsed = started.elapsed().as_secs();
+                if let Some(cb) = on_progress {
+                    cb(&format!("{chunk_label}... ({elapsed}s elapsed)"));
+                }
+                if last_step_update.elapsed() >= std::time::Duration::from_secs(30) {
+                    if let (Some(qm), Some(jid)) = (queue, job_id) {
+                        let _ = qm.set_current_step(jid, &format!("{step_label} ({elapsed}s)"));
+                    }
+                    last_step_update = std::time::Instant::now();
+                }
+            }
+        }
+    }
+}
+
 async fn complete_with_retry(
     provider: &dyn LlmProvider,
     req: &LlmRequest,
     on_progress: Option<&(dyn Fn(&str) + Send + Sync)>,
     chunk_label: &str,
+    queue: Option<&QueueManager>,
+    job_id: Option<&str>,
+    step_label: &str,
 ) -> Result<crate::providers::LlmResponse> {
     let mut active_req = req.clone();
     let mut last_err: Option<anyhow::Error> = None;
@@ -425,38 +633,40 @@ async fn complete_with_retry(
                 cb(&format!("{chunk_label} retrying (attempt {attempt}/2)..."));
             }
         }
-        let call_res = if let Some(cb) = on_progress {
-            let started = std::time::Instant::now();
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
-            ticker.tick().await;
-            let call = provider.complete(&active_req);
-            tokio::pin!(call);
-            loop {
-                tokio::select! {
-                    res = &mut call => break res,
-                    _ = ticker.tick() => {
-                        cb(&format!("{chunk_label}... ({}s elapsed)", started.elapsed().as_secs()));
-                    }
-                }
-            }
-        } else {
-            provider.complete(&active_req).await
-        };
+        let call_res = call_with_heartbeat(
+            provider,
+            &active_req,
+            on_progress,
+            chunk_label,
+            queue,
+            job_id,
+            step_label,
+        )
+        .await;
 
         match call_res {
             Ok(resp) => return Ok(resp),
             Err(err) => {
-                if attempt == 1
-                    && active_req.think_override.is_none()
-                    && crate::cli::hints::classify_provider_error(&err) == "max_output_tokens_exceeded"
-                    && err.to_string().to_ascii_lowercase().contains("during thinking")
-                {
-                    active_req.think_override =
-                        Some(crate::config::machine::ThinkSetting::Enabled(false));
-                    if let Some(cb) = on_progress {
-                        cb(&format!(
-                            "{chunk_label} thinking exhausted output budget — retrying with think=false..."
-                        ));
+                if attempt == 1 && active_req.think_override.is_none() {
+                    let err_kind = crate::cli::hints::classify_provider_error(&err);
+                    if err_kind == "max_output_tokens_exceeded"
+                        && err.to_string().to_ascii_lowercase().contains("during thinking")
+                    {
+                        active_req.think_override =
+                            Some(crate::config::machine::ThinkSetting::Enabled(false));
+                        if let Some(cb) = on_progress {
+                            cb(&format!(
+                                "{chunk_label} thinking exhausted output budget — retrying with think=false..."
+                            ));
+                        }
+                    } else if err_kind == "provider_timeout" {
+                        active_req.think_override =
+                            Some(crate::config::machine::ThinkSetting::Enabled(false));
+                        if let Some(cb) = on_progress {
+                            cb(&format!(
+                                "{chunk_label} timed out — retrying with think=false..."
+                            ));
+                        }
                     }
                 }
                 last_err = Some(err);

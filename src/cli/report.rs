@@ -206,6 +206,30 @@ async fn try_fetch_remote_report(
             Ok(Some(String::new()))
         }
         "failed" | "cancelled" => {
+            if let Some(mut partial) = st.report {
+                let stack_manifest = detect_stack_manifest(project_root);
+                post_filter_findings(&mut partial.findings, &stack_manifest);
+                verify_receipts(project_root, &mut partial.findings, &mut partial.test_cases);
+                crate::core::orchestrator::finalize_findings(&mut partial.findings);
+
+                let markdown = MarkdownReporter.render(&partial);
+                let _ = write_isolated_report(
+                    &effective.reports_dir,
+                    project_root,
+                    &partial,
+                    &markdown,
+                    false,
+                    effective.machine.queue.retention_days,
+                )?;
+                if remote::load_last_remote_job(project_id).as_deref() == Some(job_id) {
+                    remote::clear_last_remote_job(project_id);
+                }
+                return if format == ReportFormat::Json {
+                    Ok(Some(serde_json::to_string_pretty(&partial)?))
+                } else {
+                    Ok(Some(markdown))
+                };
+            }
             if remote::load_last_remote_job(project_id).as_deref() == Some(job_id) {
                 remote::clear_last_remote_job(project_id);
             }

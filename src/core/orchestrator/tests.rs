@@ -620,3 +620,157 @@ fn scales_security_max_items_from_5_to_10_for_large_output_budgets() {
         10
     );
 }
+
+struct SplitTimeoutProvider {
+    calls: AtomicUsize,
+}
+
+impl LlmProvider for SplitTimeoutProvider {
+    fn name(&self) -> &str {
+        "split-timeout"
+    }
+
+    fn model(&self) -> &str {
+        "mimo-v2.6:9b-q4_K_M"
+    }
+
+    fn complete<'a>(&'a self, req: &'a LlmRequest) -> BoxFuture<'a, Result<LlmResponse>> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let override_val = req.think_override.clone();
+        let prompt = req.user_prompt.clone();
+        Box::pin(async move {
+            if idx == 0 {
+                assert!(override_val.is_none());
+                Err(anyhow::anyhow!("Ollama stream timed out (no chunk for 90s)"))
+            } else if idx == 1 {
+                assert_eq!(
+                    override_val,
+                    Some(crate::config::machine::ThinkSetting::Enabled(false))
+                );
+                Err(anyhow::anyhow!("Ollama stream timed out (no chunk for 90s)"))
+            } else {
+                assert_eq!(
+                    override_val,
+                    Some(crate::config::machine::ThinkSetting::Enabled(false))
+                );
+                let file = if prompt.contains("src/mod_0.rs") {
+                    "src/mod_0.rs"
+                } else {
+                    "src/mod_1.rs"
+                };
+                let body = serde_json::json!({
+                    "findings": [{
+                        "id": format!("SEC-{idx}"),
+                        "severity": "P1",
+                        "source": "ai",
+                        "category": "security",
+                        "file": file,
+                        "line": 1,
+                        "title": format!("Issue in {file}"),
+                        "description": "Concrete flaw",
+                        "fix_suggestion": "Fix it",
+                        "evidence": null
+                    }]
+                })
+                .to_string();
+                Ok(LlmResponse {
+                    content: body,
+                    prompt_tokens: Some(80),
+                    completion_tokens: Some(40),
+                    model: "mimo-v2.6:9b-q4_K_M".to_string(),
+                    truncated: false,
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn splits_multi_file_chunk_with_think_false_after_timeout() {
+    let provider = SplitTimeoutProvider {
+        calls: AtomicUsize::new(0),
+    };
+    let brief = sample_brief();
+    let graph = sample_graph(&[100, 100]);
+    let out = run_hybrid_scan(
+        OrchestratorInput {
+            project_root: None,
+            job_id: None,
+            brief: &brief,
+            graph: &graph,
+            static_findings: &[],
+            focus: ScanFocus::Security,
+            context_budget_tokens: 4096,
+            max_output_tokens: 8192,
+            stack_manifest_block: "",
+            learned_rules_block: "",
+            on_progress: None,
+        },
+        &provider,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 4);
+    assert!(out.findings.iter().all(|f| f.id != "CRUX-SKIP"));
+    assert!(out.findings.iter().any(|f| f.file == "src/mod_0.rs"));
+    assert!(out.findings.iter().any(|f| f.file == "src/mod_1.rs"));
+}
+
+#[test]
+fn skips_migration_and_generated_files_in_multi_file_plans() {
+    let brief = sample_brief();
+    let graph = DependencyGraph {
+        nodes: vec![
+            GraphNode {
+                abs_path: PathBuf::from("src/auth.ts"),
+                rel_path: "src/auth.ts".to_string(),
+                hop: 0,
+                estimated_tokens: 100,
+                content: "export function login() {}".to_string(),
+                is_skeleton: false,
+            },
+            GraphNode {
+                abs_path: PathBuf::from("prisma/migrations/20260101_init/migration.sql"),
+                rel_path: "prisma/migrations/20260101_init/migration.sql".to_string(),
+                hop: 0,
+                estimated_tokens: 100,
+                content: "CREATE TABLE users (id INT);".to_string(),
+                is_skeleton: false,
+            },
+            GraphNode {
+                abs_path: PathBuf::from("src/types.d.ts"),
+                rel_path: "src/types.d.ts".to_string(),
+                hop: 0,
+                estimated_tokens: 100,
+                content: "export type User = { id: string };".to_string(),
+                is_skeleton: false,
+            },
+        ],
+        raw_code_tokens: 300,
+        total_code_tokens: 300,
+        redactions_count: 0,
+        skipped_files: 0,
+        diff_source: None,
+        enclosing_overflow: Vec::new(),
+    };
+
+    let plan = plan_micro_tasks(&brief, &[], &[], &graph, ScanFocus::Security, 4096);
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].node_indices, vec![0]);
+
+    // Explicit single migration file scan still runs (fallback to all_indices).
+    let single_mig = DependencyGraph {
+        nodes: vec![graph.nodes[1].clone()],
+        raw_code_tokens: 100,
+        total_code_tokens: 100,
+        redactions_count: 0,
+        skipped_files: 0,
+        diff_source: None,
+        enclosing_overflow: Vec::new(),
+    };
+    let single_plan = plan_micro_tasks(&brief, &[], &[], &single_mig, ScanFocus::Security, 4096);
+    assert_eq!(single_plan.len(), 1);
+    assert_eq!(single_plan[0].node_indices, vec![0]);
+}

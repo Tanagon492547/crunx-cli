@@ -82,6 +82,7 @@ async fn spawn_test_server(
     let state = Arc::new(ServerState {
         expected_token: TEST_TOKEN.to_string(),
         effective,
+        config_path: None,
         queue,
         rate_limiter: Arc::new(RateLimiter::new(rate_limit)),
         poll_rate_limiter: Arc::new(RateLimiter::new(poll_limit)),
@@ -280,6 +281,7 @@ async fn session_login_expiry_and_logout_lifecycle() {
     let state = Arc::new(ServerState {
         expected_token: TEST_TOKEN.to_string(),
         effective,
+        config_path: None,
         queue: Arc::clone(&queue),
         rate_limiter: Arc::new(RateLimiter::new(30)),
         poll_rate_limiter: Arc::new(RateLimiter::new(120)),
@@ -811,4 +813,83 @@ async fn status_check_without_report_preserves_ephemeral_report() {
         .await
         .unwrap();
     assert_eq!(fetch2.status(), StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn returns_partial_report_for_cancelled_job_with_checkpoints() {
+    let dir = tempdir().unwrap();
+    let reports_dir = dir.path().join("reports");
+    let db_path = dir.path().join("queue.db");
+    let mut machine = MachineConfig::default();
+    machine.server.rate_limit_per_minute = 30;
+    let queue = Arc::new(QueueManager::open(&db_path, machine.queue.clone()).unwrap());
+    let enq = queue
+        .enqueue(&crate::queue::model::NewJobRequest {
+            project_id: "proj-p".to_string(),
+            actor: "alice".to_string(),
+            project_name: "demo".to_string(),
+            target: "src/app.rs".to_string(),
+            total_chunks: 3,
+        })
+        .unwrap();
+    let jid = enq.ticket().job_id.clone();
+    let payload = crate::reporters::model::LlmScanPayload {
+        findings: vec![crate::reporters::model::Finding {
+            id: "SEC-1".to_string(),
+            severity: crate::reporters::model::Severity::P1,
+            source: crate::reporters::model::FindingSource::Ai,
+            category: crate::reporters::model::FindingCategory::Security,
+            file: "src/app.rs".to_string(),
+            line: Some(1),
+            title: "Saved partial issue".to_string(),
+            description: "Found before cancel".to_string(),
+            fix_suggestion: "Fix".to_string(),
+            evidence: None,
+        }],
+        test_cases: Vec::new(),
+    };
+    queue
+        .save_checkpoint(&jid, 0, &serde_json::to_string(&payload).unwrap(), "security (1/3)")
+        .unwrap();
+    queue.cancel_job(&jid, Some("proj-p")).unwrap();
+
+    let effective = EffectiveConfig {
+        machine,
+        project: ProjectConfig::default(),
+        db_path,
+        reports_dir,
+        resolved_concurrency: 1,
+    };
+    let state = Arc::new(ServerState {
+        expected_token: TEST_TOKEN.to_string(),
+        effective,
+        config_path: None,
+        queue,
+        rate_limiter: Arc::new(RateLimiter::new(30)),
+        poll_rate_limiter: Arc::new(RateLimiter::new(120)),
+        server_ephemeral: true,
+        ephemeral_reports: Arc::new(Mutex::new(HashMap::new())),
+        running_tasks: Arc::new(Mutex::new(HashMap::new())),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let resp = Client::new()
+        .get(format!(
+            "http://{addr}/api/jobs/{jid}?project_id=proj-p&actor=alice&include_report=true"
+        ))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let st: crate::server::dto::JobStatusResponse = resp.json().await.unwrap();
+    assert_eq!(st.status, "cancelled");
+    let report = st.report.expect("expected CRUX-PARTIAL report");
+    assert!(report.findings.iter().any(|f| f.id == "CRUX-PARTIAL"));
+    assert!(report.findings.iter().any(|f| f.title == "Saved partial issue"));
 }

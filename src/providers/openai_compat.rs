@@ -42,7 +42,9 @@ pub struct OpenAiCompatProvider {
     api_key: Option<String>,
     num_ctx: Option<usize>,
     think: Option<ThinkSetting>,
+    timeout_sec: u64,
     client: Client,
+    ollama_client: Client,
     structured_output_supported: AtomicBool,
     think_fallback: AtomicU8,
 }
@@ -119,6 +121,10 @@ impl OpenAiCompatProvider {
             .timeout(Duration::from_secs(timeout_sec))
             .build()
             .context("Failed to initialize HTTP client")?;
+        let ollama_client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .context("Failed to initialize Ollama streaming HTTP client")?;
 
         Ok(Self {
             name: name.to_string(),
@@ -127,7 +133,9 @@ impl OpenAiCompatProvider {
             api_key,
             num_ctx: cfg.num_ctx,
             think: cfg.think.clone(),
+            timeout_sec,
             client,
+            ollama_client,
             structured_output_supported: AtomicBool::new(cfg.structured_output.unwrap_or(true)),
             think_fallback: AtomicU8::new(THINK_MODE_CONFIGURED),
         })
@@ -192,14 +200,27 @@ impl OpenAiCompatProvider {
         if use_ollama_chat {
             match self.send_ollama_chat(req).await {
                 Ok(resp) => return Ok(resp),
-                Err(err)
-                    if err.to_string().contains("HTTP 404")
-                        || err.to_string().contains("HTTP 405") =>
-                {
-                    // Non-Ollama OpenAI-compatible server listening on port 11434 -> fall back seamlessly.
-                    return self.send_openai_chat(req).await;
+                Err(err) => {
+                    let msg = err.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    if msg.contains("HTTP 404")
+                        && lower.contains("model")
+                        && lower.contains("not found")
+                    {
+                        bail!(
+                            "Ollama model '{}' not found on {} (check OLLAMA_MODELS path or run `ollama pull {}`): {}",
+                            self.model,
+                            self.base_url,
+                            self.model,
+                            msg
+                        );
+                    }
+                    if msg.contains("HTTP 404") || msg.contains("HTTP 405") {
+                        // Non-Ollama OpenAI-compatible server listening on port 11434 -> fall back seamlessly.
+                        return self.send_openai_chat(req).await;
+                    }
+                    return Err(err);
                 }
-                Err(err) => return Err(err),
             }
         }
         self.send_openai_chat(req).await
@@ -291,7 +312,7 @@ impl OpenAiCompatProvider {
         };
 
         let resp = self
-            .client
+            .ollama_client
             .post(&url)
             .json(&payload)
             .send()
@@ -319,6 +340,7 @@ impl OpenAiCompatProvider {
             &self.model,
             &self.name,
             req.max_output_tokens,
+            self.timeout_sec,
         )
         .await
     }
@@ -1302,5 +1324,53 @@ mod tests {
         let _ = server.await;
         assert!(err.contains("during thinking"));
         assert!(err.contains("max_output_tokens_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn does_not_fallback_on_ollama_404_model_not_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"error":"model 'missing-model:7b' not found"}"#;
+            let reply = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(reply.as_bytes()).await;
+        });
+
+        let cfg = ProviderConfig {
+            provider_type: ProviderType::OpenaiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: "missing-model:7b".to_string(),
+            api_key_env: None,
+            timeout_sec: None,
+            unload_after_scan: false,
+            num_ctx: Some(8192),
+            think: None,
+            structured_output: Some(false),
+            api_key: None,
+        };
+        let provider = OpenAiCompatProvider::from_config("local_main", &cfg).unwrap();
+        let err = provider
+            .complete(&LlmRequest {
+                system_prompt: "You are CRUX.".to_string(),
+                user_prompt: "Scan.".to_string(),
+                max_output_tokens: 256,
+                temperature: 0.1,
+                json_schema: None,
+                think_override: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        let _ = server.await;
+        assert!(err.contains("OLLAMA_MODELS"), "unexpected error: {err}");
+        assert!(err.contains("ollama pull missing-model:7b"));
     }
 }

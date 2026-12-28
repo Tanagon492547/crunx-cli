@@ -7,6 +7,7 @@ pub use feedback_stats::{delete_feedback, get_stats, list_feedback, submit_feedb
 pub use jobs::{cancel_job, get_job_status, get_queue, submit_job, JobOwnerQuery, QueueQuery};
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -24,6 +25,8 @@ use crate::server::auth::RateLimiter;
 pub struct ServerState {
     pub expected_token: String,
     pub effective: EffectiveConfig,
+    /// Optional path to `~/.crux/config.toml` for hot-reloading machine config in production (`None` in unit tests).
+    pub config_path: Option<PathBuf>,
     pub queue: Arc<QueueManager>,
     pub rate_limiter: Arc<RateLimiter>,
     pub poll_rate_limiter: Arc<RateLimiter>,
@@ -51,19 +54,45 @@ fn default_true() -> bool {
 }
 
 
+pub(super) fn load_live_effective(state: &ServerState) -> EffectiveConfig {
+    if let Some(ref path) = state.config_path {
+        if let Ok(fresh_machine) = crate::config::load_machine_config(path) {
+            let mut next = state.effective.clone();
+            next.machine = fresh_machine;
+            return next;
+        }
+    }
+    state.effective.clone()
+}
+
 pub async fn health(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let active_model = crate::providers::routing::resolve_route(&state.effective.machine, RoutingRole::Scan)
-        .ok()
-        .map(|r| r.config.model.clone());
+    let live = load_live_effective(&state);
+    let resolved =
+        crate::providers::routing::resolve_route(&live.machine, RoutingRole::Scan).ok();
+    let active_model = resolved.as_ref().map(|r| r.config.model.clone());
+    let provider_timeout_sec = resolved
+        .as_ref()
+        .map(|r| r.config.timeout_sec.unwrap_or(600));
+    let num_ctx = resolved.as_ref().and_then(|r| r.config.num_ctx);
+    let think = resolved
+        .as_ref()
+        .and_then(|r| r.config.think.as_ref().map(ToString::to_string));
+    let structured_output = resolved.as_ref().and_then(|r| r.config.structured_output);
     (
         StatusCode::OK,
         Json(json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
             "active_model": active_model,
-            "max_chunks_per_job": state.effective.machine.queue.max_chunks_per_job,
-            "max_request_mb": state.effective.machine.server.max_request_mb,
-            "context_budget_tokens": state.effective.machine.budget.default_context_tokens
+            "max_chunks_per_job": live.machine.queue.max_chunks_per_job,
+            "max_request_mb": live.machine.server.max_request_mb,
+            "context_budget_tokens": live.machine.budget.default_context_tokens,
+            "provider_timeout_sec": provider_timeout_sec,
+            "job_timeout_sec": live.machine.queue.job_timeout_sec,
+            "num_ctx": num_ctx,
+            "think": think,
+            "structured_output": structured_output,
+            "max_output_tokens": live.machine.budget.max_output_tokens
         })),
     )
 }

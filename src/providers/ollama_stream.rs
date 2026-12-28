@@ -1,9 +1,14 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::providers::LlmResponse;
 
 const MIN_THINKING_CAP_TOKENS: usize = 1_500;
+const MAX_THINKING_CAP_TOKENS: usize = 2_000;
+const STREAM_CHUNK_IDLE_TIMEOUT_SECS: u64 = 90;
+const STREAM_FIRST_TOKEN_MAX_SECS: u64 = 300;
 const LOOP_CHECK_INTERVAL_BYTES: usize = 160;
 const LOOP_TAIL_WINDOW_BYTES: usize = 1_200;
 const MIN_LOOP_BLOCK_LEN: usize = 40;
@@ -79,10 +84,17 @@ pub struct OllamaStreamAccumulator {
     completion_tokens: Option<usize>,
     done_reason: Option<String>,
     last_loop_check_len: usize,
+    started_at: Instant,
+    thinking_time_cap: Duration,
 }
 
 impl OllamaStreamAccumulator {
     pub fn new(fallback_model: &str) -> Self {
+        Self::new_with_timeout(fallback_model, 600)
+    }
+
+    pub fn new_with_timeout(fallback_model: &str, request_timeout_secs: u64) -> Self {
+        let cap_secs = ((request_timeout_secs.saturating_mul(45)) / 100).max(60);
         Self {
             content: String::new(),
             thinking: String::new(),
@@ -92,6 +104,8 @@ impl OllamaStreamAccumulator {
             completion_tokens: None,
             done_reason: None,
             last_loop_check_len: 0,
+            started_at: Instant::now(),
+            thinking_time_cap: Duration::from_secs(cap_secs),
         }
     }
 
@@ -146,7 +160,16 @@ impl OllamaStreamAccumulator {
                     );
                 }
             }
-            let thinking_cap_tokens = (max_output_tokens / 2).max(MIN_THINKING_CAP_TOKENS);
+            if self.started_at.elapsed() >= self.thinking_time_cap {
+                bail!(
+                    "Ollama reasoning model '{}' exceeded thinking time cap ({}s) during thinking before producing JSON output (max_output_tokens_exceeded) — aborting stream early for think=false retry on provider '{}'",
+                    self.model,
+                    self.thinking_time_cap.as_secs(),
+                    provider_name
+                );
+            }
+            let thinking_cap_tokens =
+                (max_output_tokens / 2).clamp(MIN_THINKING_CAP_TOKENS, MAX_THINKING_CAP_TOKENS);
             let est_thinking_tokens = crate::core::estimate_tokens(&self.thinking);
             if est_thinking_tokens >= thinking_cap_tokens {
                 bail!(
@@ -183,16 +206,44 @@ pub async fn read_ollama_ndjson_stream(
     fallback_model: &str,
     provider_name: &str,
     max_output_tokens: usize,
+    request_timeout_secs: u64,
 ) -> Result<(LlmResponse, bool)> {
-    let mut acc = OllamaStreamAccumulator::new(fallback_model);
+    let mut acc = OllamaStreamAccumulator::new_with_timeout(fallback_model, request_timeout_secs);
     let mut buf: Vec<u8> = Vec::new();
     let mut done = false;
+    let mut received_any_chunk = false;
+    let stream_started = Instant::now();
+    let wall_ceiling = Duration::from_secs(((request_timeout_secs.saturating_mul(3)) / 2).max(60));
+    let first_chunk_timeout =
+        Duration::from_secs(request_timeout_secs.clamp(30, STREAM_FIRST_TOKEN_MAX_SECS));
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .context("Failed to read Ollama stream chunk")?
-    {
+    loop {
+        if stream_started.elapsed() >= wall_ceiling {
+            bail!(
+                "Ollama stream timed out after {}s wall-clock ceiling on provider '{}'",
+                wall_ceiling.as_secs(),
+                provider_name
+            );
+        }
+        let idle_timeout = if received_any_chunk {
+            Duration::from_secs(STREAM_CHUNK_IDLE_TIMEOUT_SECS)
+        } else {
+            first_chunk_timeout
+        };
+        let chunk_opt = tokio::time::timeout(idle_timeout, resp.chunk())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Ollama stream timed out (no chunk for {}s) on provider '{}'",
+                    idle_timeout.as_secs(),
+                    provider_name
+                )
+            })?
+            .context("Failed to read Ollama stream chunk")?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        received_any_chunk = true;
         buf.extend_from_slice(&chunk);
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
@@ -280,6 +331,39 @@ mod tests {
         })
         .to_string();
         let err = acc.push_line(&line, "local_qwen4", 8192).unwrap_err().to_string();
+        assert!(err.contains("during thinking"));
+        assert!(err.contains("max_output_tokens_exceeded"));
+    }
+
+    #[test]
+    fn caps_thinking_tokens_at_2000_even_for_8192_output_budget() {
+        let mut acc = OllamaStreamAccumulator::new("mimo-9b");
+        // ~2,100 tokens (> 2000 cap, well below 8192/2 = 4096) with non-repeating chars.
+        let non_repeating: String = (0..8_400)
+            .map(|i| char::from_u32(('a' as u32) + ((i * 7 + i / 13) % 26) as u32).unwrap())
+            .collect();
+        let line = serde_json::json!({
+            "model": "mimo-9b",
+            "message": { "thinking": non_repeating },
+            "done": false
+        })
+        .to_string();
+        let err = acc.push_line(&line, "local_main", 8192).unwrap_err().to_string();
+        assert!(err.contains("during thinking"));
+        assert!(err.contains("max_output_tokens_exceeded"));
+    }
+
+    #[test]
+    fn aborts_when_thinking_wall_clock_exceeds_cap() {
+        let mut acc = OllamaStreamAccumulator::new_with_timeout("mimo-9b", 600);
+        acc.thinking_time_cap = Duration::from_millis(0);
+        let line = serde_json::json!({
+            "model": "mimo-9b",
+            "message": { "thinking": "hmm" },
+            "done": false
+        })
+        .to_string();
+        let err = acc.push_line(&line, "local_main", 8192).unwrap_err().to_string();
         assert!(err.contains("during thinking"));
         assert!(err.contains("max_output_tokens_exceeded"));
     }

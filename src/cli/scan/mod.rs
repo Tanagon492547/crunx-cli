@@ -86,11 +86,16 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
             "[crux] Tip: No project spec/flow docs found in state_files — CRUX will test only what is visible in code (add spec/flow docs in .crux.toml for higher accuracy)."
         );
     }
-    let remote_limits = if let Some(ref server_url) = effective.machine.server_url {
-        Some(remote::fetch_server_limits(server_url).await)
+    let remote_health = if let Some(ref server_url) = effective.machine.server_url {
+        remote::fetch_server_health(server_url).await
     } else {
         None
     };
+    let remote_limits = remote_health.as_ref().map(|h| remote::RemoteLimits {
+        max_chunks_per_job: h.max_chunks_per_job,
+        max_request_mb: h.max_request_mb,
+        context_budget_tokens: h.context_budget_tokens,
+    });
     let budget = remote_limits
         .and_then(|l| l.context_budget_tokens)
         .unwrap_or(effective.machine.budget.default_context_tokens);
@@ -462,11 +467,27 @@ pub async fn execute(opts: ScanOptions) -> Result<()> {
                 return Ok(());
             }
 
+            let host_chunk_window = remote_health
+                .as_ref()
+                .and_then(|h| h.provider_timeout_sec)
+                .map(|t| t.saturating_mul(2).saturating_add(60))
+                .unwrap_or(0);
+            let host_job_timeout = remote_health
+                .as_ref()
+                .and_then(|h| h.job_timeout_sec)
+                .unwrap_or(0);
+            let wait_timeout = effective
+                .machine
+                .queue
+                .job_timeout_sec
+                .max(host_chunk_window)
+                .max(host_job_timeout);
+
             match remote::submit_and_wait(
                 server_url,
                 &token,
                 &remote_req,
-                effective.machine.queue.job_timeout_sec,
+                wait_timeout,
                 opts.quiet,
             )
             .await

@@ -547,3 +547,49 @@ fn model_benchmarks_separate_local_vs_cloud_and_backfill_legacy_model_from_feedb
         .expect("static bucket row");
     assert_eq!(static_row.fp_count, 1);
 }
+
+#[tokio::test]
+async fn head_queued_job_does_not_timeout_while_another_job_is_running() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("queue_head_wait.db");
+    let qm = Arc::new(QueueManager::open(&db, QueueConfig::default()).unwrap());
+
+    let j1 = qm
+        .enqueue(&req("proj-a", "alice", "src/a.rs", 2))
+        .unwrap()
+        .ticket()
+        .job_id
+        .clone();
+    let j2 = qm
+        .enqueue(&req("proj-b", "bob", "src/b.rs", 2))
+        .unwrap()
+        .ticket()
+        .job_id
+        .clone();
+
+    let guard = BasicConcurrencyGuard::new(1);
+    qm.acquire_turn(&j1, &guard, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let qm2 = Arc::clone(&qm);
+    let j2_bg = j2.clone();
+    let waiter = tokio::spawn(async move {
+        let g = BasicConcurrencyGuard::new(1);
+        // Short 150ms wait timeout; j1 runs for 350ms so j2 MUST reset deadline while running > 0.
+        qm2.acquire_turn(&j2_bg, &g, Duration::from_millis(150))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    qm.mark_completed(&j1, None).unwrap();
+
+    waiter
+        .await
+        .unwrap()
+        .expect("head queued job must not hit queue_wait_timeout while another job is running");
+    assert_eq!(qm.get_job(&j2).unwrap().unwrap().status, JobStatus::Running);
+}

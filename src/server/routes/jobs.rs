@@ -23,7 +23,7 @@ use crate::server::auth::authorize_and_limit_with_sessions;
 use crate::server::dto::{
     JobStatusResponse, QueueEntry, QueueListResponse, SubmitJobRequest, SubmitJobResponse,
 };
-use super::{default_true, peer_hint, RunningTaskGuard, ServerState};
+use super::{default_true, load_live_effective, peer_hint, RunningTaskGuard, ServerState};
 
 #[derive(Debug, Deserialize)]
 pub struct JobOwnerQuery {
@@ -97,6 +97,7 @@ pub async fn submit_job(
         enclosing_overflow: Vec::new(),
     };
 
+    let live_effective = load_live_effective(&state);
     let invariants = extract_invariants(&brief.content, DEFAULT_INVARIANT_BUDGET_TOKENS);
     let plan = plan_micro_tasks(
         &brief,
@@ -104,7 +105,7 @@ pub async fn submit_job(
         &req.static_findings,
         &graph,
         focus,
-        state.effective.machine.budget.default_context_tokens,
+        live_effective.machine.budget.default_context_tokens,
     );
 
     let outcome = match state.queue.enqueue(&NewJobRequest {
@@ -169,7 +170,7 @@ pub async fn submit_job(
                     report_root,
                     cancel_on_ctrl_c: false,
                 },
-                &state_bg.effective,
+                &live_effective,
                 Some(&state_bg.queue),
             )
             .await;
@@ -191,11 +192,24 @@ pub async fn submit_job(
                         "CRUX serve finished job"
                     );
                 }
-                Err(_) => {
+                Err(err) => {
+                    let raw = format!("{err:#}");
+                    let redacted = crate::core::redactor::Redactor::new(&[])
+                        .map(|r| r.redact(&raw).text)
+                        .unwrap_or(raw);
+                    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut chars = collapsed.chars();
+                    let head: String = chars.by_ref().take(160).collect();
+                    let sanitized = if chars.next().is_some() {
+                        format!("{head}...")
+                    } else {
+                        head
+                    };
                     tracing::warn!(
                         job_id = %job_id_bg,
                         project_id = %project_id_bg,
                         status = "failed",
+                        reason = %sanitized,
                         "CRUX serve job failed"
                     );
                 }
@@ -301,6 +315,22 @@ pub async fn get_job_status(
                     }
                 }
             }
+        }
+    } else if query.include_report && matches!(job.status.as_str(), "cancelled" | "failed") {
+        let checkpoints = state.queue.load_checkpoints(&job.id).unwrap_or_default();
+        if !checkpoints.is_empty() {
+            let live = load_live_effective(&state);
+            let active_model =
+                crate::providers::routing::resolve_route(&live.machine, RoutingRole::Scan)
+                    .ok()
+                    .map(|r| r.config.model.clone());
+            report = Some(crate::core::partial_report::assemble_partial_report(
+                &job,
+                &checkpoints,
+                &[],
+                active_model.as_deref(),
+                None,
+            ));
         }
     }
 
